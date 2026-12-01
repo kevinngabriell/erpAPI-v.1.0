@@ -1,8 +1,11 @@
 # SumoPod Webhook Forwarding Guide — Movira → Aluria
 
-This document explains how **Movira** (the main application / company page, which owns the SumoPod webhook URL) must forward Aluria subscription payment events to **Aluria (v2)**, so Aluria can activate the company's subscription.
+This document explains two related but separate things Movira does for SumoPod payments it owns the URL for:
 
-It is derived from `v2/subscription/webhook.php`, `v2/subscription/index.php`, `v2/helpers/sumopod.php` and `v2/helpers/subscription.php`. If that code changes, re-derive this doc from source rather than hand-editing it out of sync.
+1. **Server-to-server webhook** (§1–8): Movira forwards Aluria's payment events to **Aluria (v2)**, so Aluria can activate the company's subscription.
+2. **Browser return** (§9): after paying (or cancelling) on SumoPod's hosted page, the buyer's own browser is redirected to Movira's `GET /pay/redirect`, which sends it on to the right app's frontend — resolving both *which app* and *which environment (dev/prod)* from the URL the buyer was already on.
+
+It is derived from `v2/subscription/webhook.php`, `v2/subscription/index.php`, `v2/helpers/sumopod.php` and `v2/helpers/subscription.php` on the Aluria side, and `src/Controller/WebhookController.php` + `config/routes.php` in `movira_api`. If that code changes, re-derive this doc from source rather than hand-editing it out of sync.
 
 Related: [v39_subscription_payment_schema.md](migrations/v39_subscription_payment_schema.md) (tables, permission, packages), [SHARED_AUTH_MOVIRA_CORE_GUIDE.md](SHARED_AUTH_MOVIRA_CORE_GUIDE.md) (shared `movira_core_dev`).
 
@@ -135,6 +138,8 @@ if (str_starts_with($order_id, 'ALU-SUB-')) {
 - [ ] Movira needs the Aluria base URL per environment, and Aluria must be reachable from Movira's server (dev Aluria sits on Tailscale `100.98.160.119`'s network — confirm reachability from wherever Movira runs).
 - [ ] Prod: the two `aluria.*` tables from the v39 migration must exist first (see that doc's PROD section — **not yet applied**).
 - [ ] Assign the `subscription.manage` permission to a role in Aluria (otherwise checkout returns 403 and no payments will ever be created).
+- [ ] Set `ALURIA_FRONTEND_URL` (and `AGENTRA_FRONTEND_URL`, `DEFAULT_PAY_REDIRECT_URL`) in **each** `movira_api` environment's `.env` — dev's point at the dev frontend, prod's at prod. Without it the buyer is stuck on a generic `200 Payment received`/`Payment cancelled` after paying (see §9).
+- [ ] Set `SUMOPOD_SUCCESS_URL` / `SUMOPOD_CANCEL_URL` in **Aluria's** `v2/.env` to that environment's `movira_api` `/pay/redirect` endpoint with `?status=success` / `?status=cancel` (e.g. `https://dev.getmovira.com/pay/redirect?status=success`) — **not** a direct Aluria frontend URL.
 
 ## 8. Testing
 
@@ -148,7 +153,30 @@ if (str_starts_with($order_id, 'ALU-SUB-')) {
    - Altered body or secret → `401 Invalid signature`.
 4. **Negative path through Movira**: stop Aluria (or block the route) and confirm Movira returns a non-2xx so SumoPod marks the delivery failed and can resend it from the Webhooks tab.
 
-## 9. Things Movira should know
+## 9. Browser return (`GET /pay/redirect`)
+
+This is independent of the webhook above — it's the buyer's own browser, not a signed server call, and there is no Svix signature to verify. Nothing here can activate a subscription; it only decides where to send the buyer's browser after SumoPod's hosted payment page.
+
+**Why it goes through Movira at all:** SumoPod's `success_return_url` / `cancel_return_url` are set once per payment (`createSumoPodPayment()` payload), but there's nothing stopping each app or environment from using a different literal URL — so this hop isn't strictly required by a SumoPod platform limit the way the webhook's one-URL-per-project is. It's used anyway so routing stays in one place (same `order_id`-prefix table the webhook already uses) instead of being duplicated per app, and so the *environment* resolves automatically: dev Aluria talks to a dev `movira_api`, prod Aluria to prod `movira_api`, and each instance's own `.env` points at its own frontend.
+
+```
+Buyer's browser ──(after paying)──▶ Movira GET /pay/redirect?status=success&order_id=ALU-SUB-...
+                                       │ order_id starts with "ALU-SUB-"?
+                                       │   yes → 302 to ALURIA_FRONTEND_URL?status=success&order_id=...
+                                       │   AGT-SUB- → AGENTRA_FRONTEND_URL, same way
+                                       │   no match / target env empty → DEFAULT_PAY_REDIRECT_URL,
+                                       │     else a generic "Payment received/cancelled" 200
+                                       ▼
+                        Aluria/Agentra frontend's own success or cancel page
+```
+
+- **Aluria side**: `helpers/subscription.php`'s `startSubscriptionPayment()` sets `success_return_url` / `cancel_return_url` to `SUMOPOD_SUCCESS_URL` / `SUMOPOD_CANCEL_URL` (Movira's `/pay/redirect?status=success` / `?status=cancel`) with `order_id` and `payment_id` appended by `appendPaymentQueryToRedirectUrl()` — never a direct Aluria frontend URL.
+- **Movira side**: `WebhookController::payRedirect()` reads `order_id` + `status` from the query string to pick a target (same prefix table as the webhook: `FRONTEND_TARGETS`, `ALU-SUB-` → `ALURIA_FRONTEND_URL`, `AGT-SUB-` → `AGENTRA_FRONTEND_URL`), then issues a `302 Location` to `{that app's frontend URL}` with **every** incoming query param forwarded as-is (plus `status` normalized to `success`/`cancel`) — so `order_id`, `payment_id`, or anything an app adds later all survive without Movira needing to know their names. Unmatched prefix or unconfigured target URL → `DEFAULT_PAY_REDIRECT_URL` if set, else a plain `200 Payment received`/`Payment cancelled`.
+- This is a **separate** env setup from the webhook's `ALURIA_WEBHOOK_URL` / `AGENTRA_WEBHOOK_URL`: `ALURIA_FRONTEND_URL` points at a page in the app's UI (`https://aluria.getmovira.com/subscription/return`, VenkenReact's `SubscriptionReturn` page), not at an API endpoint.
+- `SubscriptionReturn` bounces straight into `/settings/subscription` (through `/login?redirect=...` first if the session was lost in the tab SumoPod's QR page opened in), which already loads `latest_payment` on mount. The webhook is what actually activates the subscription and can race the browser redirect, or fail independently — so nothing here trusts `status=success` as proof of payment; it only reflects what SumoPod's hosted page did.
+- `DEFAULT_PAY_REDIRECT_URL` (Movira frontend, `~/movira`, `src/app/pay/status`) is a generic, app-agnostic fallback — it doesn't know or claim which app was paid for, just acknowledges the browser return.
+
+## 10. Things Movira should know
 
 - A user's JWT carries `days_remaining` from login time. After activation the company page / Aluria shows the new period only after the user logs in again (or the token refreshes).
 - Paid subscriptions are **not** written to core `app_invoice` / `app_payment` (the core portal owns invoice numbering and `unique_code` matching). If Movira's company page lists invoices, Aluria subscription payments will not appear there — they live in `aluria_dev.subscription_payment` (`aluria.subscription_payment` in prod). Open decision.

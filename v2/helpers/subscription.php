@@ -246,6 +246,11 @@ function fetchPurchasablePackages($conn, ?string $customer_id, ?string $only_ser
 
 // ── Checkout ─────────────────────────────────────────────────────────────────
 
+function appendPaymentQueryToRedirectUrl(string $base_url, string $order_id, string $payment_id): string {
+    $separator = str_contains($base_url, '?') ? '&' : '?';
+    return $base_url . $separator . http_build_query(['order_id' => $order_id, 'payment_id' => $payment_id]);
+}
+
 function expireStaleSubscriptionPayments($conn, $company_id) {
     $now = date('Y-m-d H:i:s');
     mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".subscription_payment SET status = 'expired', updated_at = '$now'
@@ -302,8 +307,12 @@ function startSubscriptionPayment($conn, string $company_id, array $package, ?st
         'expires_in_hours'         => SUBSCRIPTION_PAYMENT_EXPIRES_IN_HOURS,
         'payment_method_type_code' => 'QRIS',
     ];
-    if (SUMOPOD_SUCCESS_URL !== '') $gateway_payload['success_return_url'] = SUMOPOD_SUCCESS_URL;
-    if (SUMOPOD_CANCEL_URL !== '')  $gateway_payload['cancel_return_url']  = SUMOPOD_CANCEL_URL;
+    // order_id lets Movira's /pay/redirect route the browser back to the right app
+    // (prefix-matched, same convention as the webhook forwarder) and environment;
+    // payment_id lets Aluria's own landing page query this payment's status directly
+    // instead of re-deriving it from order_id. Movira forwards both through untouched.
+    if (SUMOPOD_SUCCESS_URL !== '') $gateway_payload['success_return_url'] = appendPaymentQueryToRedirectUrl(SUMOPOD_SUCCESS_URL, $order_id, $payment_id);
+    if (SUMOPOD_CANCEL_URL !== '')  $gateway_payload['cancel_return_url']  = appendPaymentQueryToRedirectUrl(SUMOPOD_CANCEL_URL, $order_id, $payment_id);
 
     $gateway      = createSumoPodPayment($gateway_payload);
     $gateway_data = $gateway['data'] ?? [];

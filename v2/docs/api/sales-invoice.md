@@ -150,7 +150,7 @@ Create a new sales invoice together with its items. Server-side sets `status_id`
 | product_name | string | Yes | — |
 | quantity | number | Yes | — |
 | unit_price | number | Yes | — |
-| tax | number | No | Defaults to `0` |
+| tax | number | No | Defaults to `0`. A **percentage** (e.g. `11` = 11%), not a rupiah amount — totals, AR and export compute `quantity × unit_price × (1 + tax/100)` |
 
 #### Response `201 Created`
 
@@ -278,7 +278,7 @@ Get detail of a single sales invoice, including its nested `items` array.
         "product_name": "Steel Rod 12mm",
         "quantity": 100,
         "unit_price": 50000,
-        "tax": 5000,
+        "tax": 11,
         "created_by": "Budi Santoso",
         "created_at": "2026-07-01 10:00:00",
         "updated_by": null,
