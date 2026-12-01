@@ -10,7 +10,7 @@
 // company; HTTP requires ?debug=1 gated by system.digest.run.
 //
 // Crontab line (install per v2/docs/NOTIFICATION_CRON_WEBSOCKET_DEPLOY_GUIDE.md):
-//   */10 * * * * php /home/ubuntu/apps/erpAPI-dev/v2/subscription/reconcile.php >> /var/log/subscription_reconcile.log 2>&1
+//   */5 * * * * php /home/ubuntu/apps/erpAPI-dev/v2/subscription/reconcile.php >> /var/log/subscription_reconcile.log 2>&1
 
 require_once __DIR__ . '/../general.php';
 require_once __DIR__ . '/../connection/db.php';
@@ -18,7 +18,7 @@ require_once __DIR__ . '/../helpers/audit_log.php';
 require_once __DIR__ . '/../helpers/notification.php';
 require_once __DIR__ . '/../helpers/permission.php';
 
-const STALE_PENDING_MINUTES = 30;
+const STALE_PENDING_MINUTES = 10;
 
 function getStalePendingPayments($conn, $company_id) {
     $company_id_sql = mysqli_real_escape_string($conn, $company_id);
