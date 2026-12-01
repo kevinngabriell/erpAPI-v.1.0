@@ -139,7 +139,7 @@ if (str_starts_with($order_id, 'ALU-SUB-')) {
 - [ ] Prod: the two `aluria.*` tables from the v39 migration must exist first (see that doc's PROD section — **not yet applied**).
 - [ ] Assign the `subscription.manage` permission to a role in Aluria (otherwise checkout returns 403 and no payments will ever be created).
 - [ ] Set `ALURIA_FRONTEND_URL` (and `AGENTRA_FRONTEND_URL`, `DEFAULT_PAY_REDIRECT_URL`) in **each** `movira_api` environment's `.env` — dev's point at the dev frontend, prod's at prod. Without it the buyer is stuck on a generic `200 Payment received`/`Payment cancelled` after paying (see §9).
-- [ ] Set `SUMOPOD_SUCCESS_URL` / `SUMOPOD_CANCEL_URL` in **Aluria's** `v2/.env` to that environment's `movira_api` `/pay/redirect` endpoint with `?status=success` / `?status=cancel` (e.g. `https://dev.getmovira.com/pay/redirect?status=success`) — **not** a direct Aluria frontend URL.
+- [ ] Set `SUMOPOD_SUCCESS_URL` / `SUMOPOD_CANCEL_URL` in **Aluria's** `v2/.env` to that environment's `movira_api` `/api/v2/pay/redirect` endpoint (same base path as the webhook, `/api/v2/webhooks/sumopod` — movira_api's own prefix stripping expects the full `api/v2/...` path; nginx must forward it unstripped, see the 2026-12 incident note in §9) with `?status=success` / `?status=cancel` (e.g. `https://dev.getmovira.com/api/v2/pay/redirect?status=success`) — **not** a direct Aluria frontend URL.
 
 ## 8. Testing
 
@@ -153,14 +153,16 @@ if (str_starts_with($order_id, 'ALU-SUB-')) {
    - Altered body or secret → `401 Invalid signature`.
 4. **Negative path through Movira**: stop Aluria (or block the route) and confirm Movira returns a non-2xx so SumoPod marks the delivery failed and can resend it from the Webhooks tab.
 
-## 9. Browser return (`GET /pay/redirect`)
+## 9. Browser return (`GET /api/v2/pay/redirect`)
+
+> **Public path note (2026-12):** movira_api's own routing (`config/routes.php`, `src/Http/Request.php`) expects the full `api/v2/...` path to arrive at PHP intact — it does its own prefix stripping and does not rely on nginx stripping `/api`. An nginx `proxy_pass http://127.0.0.1:9000/;` (trailing slash) was stripping `/api/` before forwarding, which made *every* `/api/*` route — not just this one — 404 with a generic gateway shape (`{"code":404,...}`, distinguishable from movira_api's own `Response::notFound()`, which always uses a string `error.code` like `"ERR_COMMON_002"`). Fixed by dropping the trailing slash (`proxy_pass http://127.0.0.1:9000;`) in the nginx vhost. If `/api/v2/...` routes ever 404 with that generic shape again, check this first before assuming a code/route bug.
 
 This is independent of the webhook above — it's the buyer's own browser, not a signed server call, and there is no Svix signature to verify. Nothing here can activate a subscription; it only decides where to send the buyer's browser after SumoPod's hosted payment page.
 
 **Why it goes through Movira at all:** SumoPod's `success_return_url` / `cancel_return_url` are set once per payment (`createSumoPodPayment()` payload), but there's nothing stopping each app or environment from using a different literal URL — so this hop isn't strictly required by a SumoPod platform limit the way the webhook's one-URL-per-project is. It's used anyway so routing stays in one place (same `order_id`-prefix table the webhook already uses) instead of being duplicated per app, and so the *environment* resolves automatically: dev Aluria talks to a dev `movira_api`, prod Aluria to prod `movira_api`, and each instance's own `.env` points at its own frontend.
 
 ```
-Buyer's browser ──(after paying)──▶ Movira GET /pay/redirect?status=success&order_id=ALU-SUB-...
+Buyer's browser ──(after paying)──▶ Movira GET /api/v2/pay/redirect?status=success&order_id=ALU-SUB-...
                                        │ order_id starts with "ALU-SUB-"?
                                        │   yes → 302 to ALURIA_FRONTEND_URL?status=success&order_id=...
                                        │   AGT-SUB- → AGENTRA_FRONTEND_URL, same way
@@ -170,7 +172,7 @@ Buyer's browser ──(after paying)──▶ Movira GET /pay/redirect?status=su
                         Aluria/Agentra frontend's own success or cancel page
 ```
 
-- **Aluria side**: `helpers/subscription.php`'s `startSubscriptionPayment()` sets `success_return_url` / `cancel_return_url` to `SUMOPOD_SUCCESS_URL` / `SUMOPOD_CANCEL_URL` (Movira's `/pay/redirect?status=success` / `?status=cancel`) with `order_id` and `payment_id` appended by `appendPaymentQueryToRedirectUrl()` — never a direct Aluria frontend URL.
+- **Aluria side**: `helpers/subscription.php`'s `startSubscriptionPayment()` sets `success_return_url` / `cancel_return_url` to `SUMOPOD_SUCCESS_URL` / `SUMOPOD_CANCEL_URL` (Movira's `/api/v2/pay/redirect?status=success` / `?status=cancel`) with `order_id` and `payment_id` appended by `appendPaymentQueryToRedirectUrl()` — never a direct Aluria frontend URL.
 - **Movira side**: `WebhookController::payRedirect()` reads `order_id` + `status` from the query string to pick a target (same prefix table as the webhook: `FRONTEND_TARGETS`, `ALU-SUB-` → `ALURIA_FRONTEND_URL`, `AGT-SUB-` → `AGENTRA_FRONTEND_URL`), then issues a `302 Location` to `{that app's frontend URL}` with **every** incoming query param forwarded as-is (plus `status` normalized to `success`/`cancel`) — so `order_id`, `payment_id`, or anything an app adds later all survive without Movira needing to know their names. Unmatched prefix or unconfigured target URL → `DEFAULT_PAY_REDIRECT_URL` if set, else a plain `200 Payment received`/`Payment cancelled`.
 - This is a **separate** env setup from the webhook's `ALURIA_WEBHOOK_URL` / `AGENTRA_WEBHOOK_URL`: `ALURIA_FRONTEND_URL` points at a page in the app's UI (`https://aluria.getmovira.com/subscription/return`, VenkenReact's `SubscriptionReturn` page), not at an API endpoint.
 - `SubscriptionReturn` bounces straight into `/settings/subscription` (through `/login?redirect=...` first if the session was lost in the tab SumoPod's QR page opened in), which already loads `latest_payment` on mount. The webhook is what actually activates the subscription and can race the browser redirect, or fail independently — so nothing here trusts `status=success` as proof of payment; it only reflects what SumoPod's hosted page did.

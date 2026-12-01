@@ -107,6 +107,68 @@ function getDetailSubscriptionPayment($conn, $payment_id, $company_id) {
     jsonResponse(200, 'Payment found', $payment);
 }
 
+// Manual counterpart to handleSumoPodWebhook() in webhook.php, for a payment
+// stuck 'pending' because the webhook never arrived — CS confirms the real
+// outcome against SumoPod's dashboard (no API exists to query it automatically,
+// see subscription/reconcile.php) and applies it here.
+function reconcileSubscriptionPayment($conn, $payment_id, $input, $username, $company_id) {
+    $required = ['resolution'];
+    foreach ($required as $field) {
+        if (!isset($input[$field]) || trim((string)$input[$field]) === '') {
+            jsonResponse(400, "$field is required");
+            return;
+        }
+    }
+
+    $resolution = $input['resolution'];
+    if (!in_array($resolution, ['completed', 'failed', 'expired'], true)) {
+        jsonResponse(400, 'resolution must be one of: completed, failed, expired');
+        return;
+    }
+
+    $note = isset($input['note']) ? trim((string)$input['note']) : null;
+
+    $now = date('Y-m-d H:i:s');
+    $conn->begin_transaction();
+    try {
+        $result = mysqli_query($conn, "SELECT * FROM " . APP_SCHEMA . ".subscription_payment
+            WHERE id = '$payment_id' AND company_id = '$company_id' LIMIT 1 FOR UPDATE");
+        $payment = $result ? mysqli_fetch_assoc($result) : null;
+
+        if (!$payment) {
+            $conn->rollback();
+            jsonResponse(404, 'Payment not found');
+            return;
+        }
+
+        if ($payment['status'] !== 'pending') {
+            $conn->rollback();
+            jsonResponse(409, 'Payment already ' . $payment['status']);
+            return;
+        }
+
+        if ($resolution === 'completed') {
+            $subscription_id = activateSubscriptionFromPayment($conn, $payment, $now);
+            mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".subscription_payment SET
+                    status = 'completed', subscription_id = '$subscription_id',
+                    paid_at = '$now', activated_at = '$now', updated_at = '$now'
+                WHERE id = '$payment_id'");
+            insertAuditLog($conn, $company_id, 'subscription', $payment_id, 'payment_manually_completed', $username, "order_id={$payment['order_id']} subscription_id=$subscription_id note=" . ($note ?? ''));
+            $conn->commit();
+            jsonResponse(200, 'Payment marked completed and subscription activated');
+            return;
+        }
+
+        mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".subscription_payment SET status = '$resolution', updated_at = '$now' WHERE id = '$payment_id'");
+        insertAuditLog($conn, $company_id, 'subscription', $payment_id, 'payment_manually_' . $resolution, $username, "order_id={$payment['order_id']} note=" . ($note ?? ''));
+        $conn->commit();
+        jsonResponse(200, 'Payment marked ' . $resolution);
+    } catch (Exception $e) {
+        $conn->rollback();
+        throw $e;
+    }
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 $authUser    = requireAuth();
@@ -121,6 +183,7 @@ if (!$company_id) {
 }
 
 $payment_id = $parts[4] ?? null;
+$sub_action = $parts[5] ?? null;
 
 try {
     $conn = getConn();
@@ -138,6 +201,14 @@ try {
         }
         $input = json_decode(file_get_contents('php://input'), true) ?? [];
         createSubscriptionPayment($conn, $input, $username, $company_id);
+    } elseif ($action === 'payments' && $payment_id && $sub_action === 'reconcile' && $method === 'POST') {
+        if (!userHasPermission($conn, $app_role_id, SUBSCRIPTION_MANAGE_PERMISSION)) {
+            jsonResponse(403, 'You do not have permission to manage the subscription');
+            exit;
+        }
+        $payment_id_escaped = mysqli_real_escape_string($conn, $payment_id);
+        $input = json_decode(file_get_contents('php://input'), true) ?? [];
+        reconcileSubscriptionPayment($conn, $payment_id_escaped, $input, $username, $company_id);
     } elseif ($action === 'payments' && $payment_id && $method === 'GET') {
         getDetailSubscriptionPayment($conn, $payment_id, $company_id);
     } else {
