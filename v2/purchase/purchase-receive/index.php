@@ -11,6 +11,60 @@ require_once __DIR__ . '/../../helpers/warehouse_stock.php';
 
 use PhpOffice\PhpWord\PhpWord;
 
+// Validates and normalizes items[].lots[] for one receive item. When $lots_input
+// is empty/absent, falls back to a single implicit lot covering the whole item
+// quantity (backward-compatible with the pre-split API shape), using
+// $default_qc_hold (the document-level qc_hold) as its QC state. When lots are
+// given, their quantities must sum exactly to $item_quantity — otherwise stock
+// posted at approve time silently wouldn't match what was actually received.
+function validateAndBuildPurchaseReceiveLots($lots_input, $item_quantity, $default_qc_hold) {
+    $rows = [];
+    if (is_array($lots_input) && count($lots_input) > 0) {
+        $sum = '0';
+        foreach ($lots_input as $lot) {
+            if (!isset($lot['quantity']) || (float)$lot['quantity'] <= 0) {
+                throw new Exception('items.lots.quantity must be greater than 0');
+            }
+            $qty = (string)$lot['quantity'];
+            $sum = bcadd($sum, $qty, 3);
+            $rows[] = [
+                'lot_number' => (isset($lot['lot_number']) && trim((string)$lot['lot_number']) !== '') ? trim((string)$lot['lot_number']) : null,
+                'quantity'   => $qty,
+                'qc_hold'    => !empty($lot['qc_hold']) ? 1 : 0,
+            ];
+        }
+        if (bccomp($sum, (string)$item_quantity, 3) !== 0) {
+            throw new Exception("items.lots quantity total ($sum) must equal item quantity ($item_quantity)");
+        }
+    } else {
+        $rows[] = ['lot_number' => null, 'quantity' => (string)$item_quantity, 'qc_hold' => !empty($default_qc_hold) ? 1 : 0];
+    }
+    return $rows;
+}
+
+function insertPurchaseReceiveItemLots($conn, $purchase_receive_item_id, $rows, $username, $now) {
+    foreach ($rows as $row) {
+        $id             = generateUUID();
+        $lot_number_sql = $row['lot_number'] !== null ? "'" . mysqli_real_escape_string($conn, $row['lot_number']) . "'" : 'NULL';
+        $quantity_sql   = mysqli_real_escape_string($conn, (string)$row['quantity']);
+        $qc_hold_sql    = $row['qc_hold'] ? 1 : 0;
+
+        $sql = "INSERT INTO " . APP_SCHEMA . ".purchase_receive_item_lot
+                (id, purchase_receive_item_id, lot_number, quantity, qc_hold, created_by, created_at)
+                VALUES ('$id', '$purchase_receive_item_id', $lot_number_sql, $quantity_sql, $qc_hold_sql, '$username', '$now')";
+        if (!mysqli_query($conn, $sql)) {
+            throw new Exception(mysqli_error($conn));
+        }
+    }
+}
+
+function getPurchaseReceiveItemLots($conn, $purchase_receive_item_id) {
+    $purchase_receive_item_id = mysqli_real_escape_string($conn, $purchase_receive_item_id);
+    $result = mysqli_query($conn, "SELECT id, lot_number, quantity, qc_hold FROM " . APP_SCHEMA . ".purchase_receive_item_lot
+            WHERE purchase_receive_item_id = '$purchase_receive_item_id' AND deleted_at IS NULL ORDER BY created_at ASC");
+    return $result ? mysqli_fetch_all($result, MYSQLI_ASSOC) : [];
+}
+
 function getPurchaseStatusIdByName($conn, $status_name) {
     $status_name = mysqli_real_escape_string($conn, $status_name);
     $result = mysqli_query($conn, "SELECT id FROM " . APP_SCHEMA . ".purchase_status WHERE status_name = '$status_name' AND deleted_at IS NULL LIMIT 1");
@@ -91,6 +145,8 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
         return;
     }
 
+    $qc_hold = !empty($input['qc_hold']) ? 1 : 0;
+
     foreach ($input['items'] as $item) {
         $item_required = ['product_name', 'quantity', 'packaging_size', 'unit_price'];
         foreach ($item_required as $field) {
@@ -98,6 +154,12 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
                 jsonResponse(400, "items.$field is required");
                 return;
             }
+        }
+        try {
+            validateAndBuildPurchaseReceiveLots($item['lots'] ?? null, $item['quantity'], $qc_hold);
+        } catch (Exception $e) {
+            jsonResponse(400, $e->getMessage());
+            return;
         }
     }
 
@@ -119,7 +181,6 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
         }
         $location_id_sql = "'$location_id'";
     }
-    $qc_hold = !empty($input['qc_hold']) ? 1 : 0;
 
     $po_check = mysqli_query($conn, "SELECT po_display_number FROM " . APP_SCHEMA . ".purchase_order WHERE id = '$purchase_order_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($po_check) === 0) {
@@ -163,6 +224,9 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
             if (!mysqli_query($conn, $item_sql)) {
                 throw new Exception(mysqli_error($conn));
             }
+
+            $lot_rows = validateAndBuildPurchaseReceiveLots($item['lots'] ?? null, $quantity, $qc_hold);
+            insertPurchaseReceiveItemLots($conn, $item_id, $lot_rows, $username, $now);
         }
 
         insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'created', $username);
@@ -217,7 +281,12 @@ function getDetailPurchaseReceive($conn, $purchase_receive_id, $company_id) {
             CONCAT(cu.first_name, ' ', cu.last_name) AS created_by,
             CONCAT(uu.first_name, ' ', uu.last_name) AS updated_by
             FROM $items_from WHERE pri.purchase_receive_id = '$purchase_receive_id' AND pri.deleted_at IS NULL ORDER BY pri.created_at ASC");
-    $purchase_receive['items'] = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
+    $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
+    foreach ($items as &$item) {
+        $item['lots'] = getPurchaseReceiveItemLots($conn, $item['id']);
+    }
+    unset($item);
+    $purchase_receive['items'] = $items;
 
     jsonResponse(200, 'Purchase receive found', $purchase_receive);
 }
@@ -352,22 +421,44 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
             throw new Exception('Warehouse stock for this receive was already posted');
         }
 
-        $items_result = mysqli_query($conn, "SELECT product_name, quantity FROM " . APP_SCHEMA . ".purchase_receive_item
+        $items_result = mysqli_query($conn, "SELECT id, product_name, quantity FROM " . APP_SCHEMA . ".purchase_receive_item
                 WHERE purchase_receive_id = '$purchase_receive_id' AND deleted_at IS NULL");
         $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
 
-        $qc_status   = !empty($purchase_receive['qc_hold']) ? 'hold' : 'passed';
-        $unmatched   = [];
+        // Each PO item line can be split across several physical LOTs (e.g.
+        // 1000kg arriving as 10 x 100kg drums, each with its own supplier
+        // batch number and its own QC outcome). warehouse_transaction has a
+        // UNIQUE(company_id, source_module, source_document_id), so this
+        // document can only ever own ONE transaction row — every LOT opened
+        // here is posted as one line item of that single transaction, not as
+        // separate transactions per LOT (or per item).
+        $unmatched        = [];
+        $stock_in_items   = [];
         foreach ($items as $item) {
             $product_id = findProductIdByName($conn, $company_id, $item['product_name']);
             if (!$product_id) {
                 $unmatched[] = $item['product_name'];
                 continue;
             }
-            receiveWarehouseStockIn(
-                $conn, $company_id, $username, $product_id, $purchase_receive['location_id'],
-                $item['quantity'], $purchase_receive['receiving_date'], $qc_status,
-                'purchase_receive', $purchase_receive_id,
+
+            $lots = getPurchaseReceiveItemLots($conn, $item['id']);
+            foreach ($lots as $lot) {
+                $qc_status        = !empty($lot['qc_hold']) ? 'hold' : 'passed';
+                $warehouse_lot_id = createWarehouseLotRecord(
+                    $conn, $company_id, $username, $product_id, $purchase_receive['location_id'],
+                    $purchase_receive['receiving_date'], $qc_status, 'purchase_receive', $purchase_receive_id,
+                    $lot['lot_number']
+                );
+                if ((float)$lot['quantity'] > 0) {
+                    $stock_in_items[] = ['warehouse_lot_id' => $warehouse_lot_id, 'product_id' => $product_id, 'quantity' => $lot['quantity']];
+                }
+            }
+        }
+
+        if (!empty($stock_in_items)) {
+            createWarehouseStockMovement(
+                $conn, $company_id, $username, $purchase_receive['receiving_date'], 'stock_in',
+                $stock_in_items, 'purchase_receive', $purchase_receive_id,
                 "Purchase Receive {$purchase_receive['po_display_number']}"
             );
         }

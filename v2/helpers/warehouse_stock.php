@@ -119,26 +119,44 @@ function assertWarehouseSyncNotAlreadyApplied($conn, $company_id, $source_module
     return !($result && mysqli_num_rows($result) > 0);
 }
 
-// Opens a brand-new lot at the given location and posts a stock_in for it —
-// hooked into Purchase Receive approval. $qc_status: 'passed' makes the stock
-// immediately available; 'hold' quarantines it until released via
-// PATCH /warehouse-lot/{id}/release-qc (warehouse.qc.release).
-function receiveWarehouseStockIn($conn, $company_id, $username, $product_id, $location_id, $quantity, $lot_date, $qc_status, $source_module, $source_document_id, $notes = null) {
-    if ((float)$quantity <= 0) return null;
-
+// Opens a brand-new, empty (0-balance) lot at the given location — on its own,
+// not yet posted as any stock movement. Split out from receiveWarehouseStockIn()
+// so a document with several LOT rows (several of these) can still post exactly
+// ONE warehouse_transaction for all of them together — warehouse_transaction has
+// a UNIQUE(company_id, source_module, source_document_id), so one source
+// document can only ever own a single transaction row, no matter how many LOTs
+// it opens. $qc_status: 'passed' makes the stock immediately available; 'hold'
+// quarantines it until released via PATCH /warehouse-lot/{id}/release-qc
+// (warehouse.qc.release).
+function createWarehouseLotRecord($conn, $company_id, $username, $product_id, $location_id, $lot_date, $qc_status, $source_module, $source_document_id, $lot_number = null) {
     $warehouse_lot_id = generateUUID();
     $now              = date('Y-m-d H:i:s');
     $location_id_sql  = $location_id ? "'" . mysqli_real_escape_string($conn, $location_id) . "'" : 'NULL';
     $product_id_sql   = mysqli_real_escape_string($conn, $product_id);
     $lot_date_sql      = mysqli_real_escape_string($conn, $lot_date);
     $qc_status_sql     = mysqli_real_escape_string($conn, $qc_status);
+    $lot_number_sql    = ($lot_number !== null && trim((string)$lot_number) !== '') ? "'" . mysqli_real_escape_string($conn, trim((string)$lot_number)) . "'" : 'NULL';
 
     $sql = "INSERT INTO " . APP_SCHEMA . ".warehouse_lot
-            (id, company_id, location_id, product_id, lot_date, beginning_balance, end_balance, qc_status, source_module, source_document_id, created_by, created_at)
-            VALUES ('$warehouse_lot_id', '$company_id', $location_id_sql, '$product_id_sql', '$lot_date_sql', 0, 0, '$qc_status_sql', '" . mysqli_real_escape_string($conn, $source_module) . "', '" . mysqli_real_escape_string($conn, $source_document_id) . "', '$username', '$now')";
+            (id, company_id, location_id, product_id, lot_number, lot_date, beginning_balance, end_balance, qc_status, source_module, source_document_id, created_by, created_at)
+            VALUES ('$warehouse_lot_id', '$company_id', $location_id_sql, '$product_id_sql', $lot_number_sql, '$lot_date_sql', 0, 0, '$qc_status_sql', '" . mysqli_real_escape_string($conn, $source_module) . "', '" . mysqli_real_escape_string($conn, $source_document_id) . "', '$username', '$now')";
     if (!mysqli_query($conn, $sql)) {
         throw new Exception(mysqli_error($conn));
     }
+
+    return $warehouse_lot_id;
+}
+
+// Convenience wrapper for the single-lot case: opens one lot and immediately
+// posts a stock_in for it as its own transaction. Do NOT call this more than
+// once for the same $source_module/$source_document_id (see the UNIQUE
+// constraint note above) — for multiple LOTs on one document, call
+// createWarehouseLotRecord() per LOT instead and post them together with a
+// single createWarehouseStockMovement() call.
+function receiveWarehouseStockIn($conn, $company_id, $username, $product_id, $location_id, $quantity, $lot_date, $qc_status, $source_module, $source_document_id, $notes = null, $lot_number = null) {
+    if ((float)$quantity <= 0) return null;
+
+    $warehouse_lot_id = createWarehouseLotRecord($conn, $company_id, $username, $product_id, $location_id, $lot_date, $qc_status, $source_module, $source_document_id, $lot_number);
 
     createWarehouseStockMovement(
         $conn, $company_id, $username, $lot_date, 'stock_in',

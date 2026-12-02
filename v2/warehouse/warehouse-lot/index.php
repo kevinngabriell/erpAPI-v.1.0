@@ -22,6 +22,12 @@ function getAllWarehouseLots($conn, $company_id, $params) {
     if (isset($params['qc_status']) && in_array($params['qc_status'], ['pending', 'passed', 'hold'], true)) {
         $where .= " AND wl.qc_status = '" . $params['qc_status'] . "'";
     }
+    if (isset($params['source_module']) && trim($params['source_module']) !== '') {
+        $where .= " AND wl.source_module = '" . mysqli_real_escape_string($conn, $params['source_module']) . "'";
+    }
+    if (isset($params['source_document_id']) && trim($params['source_document_id']) !== '') {
+        $where .= " AND wl.source_document_id = '" . mysqli_real_escape_string($conn, $params['source_document_id']) . "'";
+    }
 
     $from = APP_SCHEMA . ".warehouse_lot wl
             LEFT JOIN " . CORE_SCHEMA . ".app_user cu ON cu.user_id COLLATE utf8mb4_general_ci = wl.created_by
