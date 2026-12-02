@@ -7,6 +7,7 @@ require_once __DIR__ . '/../../helpers/excel_export.php';
 require_once __DIR__ . '/../../helpers/notification.php';
 require_once __DIR__ . '/../../helpers/pagination.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/warehouse_stock.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 
@@ -303,15 +304,21 @@ function deleteSalesDelivery($conn, $sales_delivery_id, $username, $company_id) 
 
 function approveSalesDelivery($conn, $sales_delivery_id, $input, $username, $company_id) {
     $sales_delivery_id = mysqli_real_escape_string($conn, $sales_delivery_id);
-    $check = mysqli_query($conn, "SELECT sd.do_display_number, sd.created_by, c.customer_name
+    $check = mysqli_query($conn, "SELECT sd.do_display_number, sd.created_by, sd.delivery_date, ss.status_name, c.customer_name
             FROM " . APP_SCHEMA . ".sales_delivery sd
             LEFT JOIN " . APP_SCHEMA . ".customer c ON c.id = sd.customer_id
+            LEFT JOIN " . APP_SCHEMA . ".sales_status ss ON ss.id = sd.status_id
             WHERE sd.id = '$sales_delivery_id' AND sd.company_id = '$company_id' AND sd.deleted_at IS NULL LIMIT 1");
     if (mysqli_num_rows($check) === 0) {
         jsonResponse(404, 'Sales delivery not found');
         return;
     }
     $sales_delivery = mysqli_fetch_assoc($check);
+
+    if ($sales_delivery['status_name'] === 'Approved') {
+        jsonResponse(400, 'Sales delivery is already approved');
+        return;
+    }
 
     $status_id = getSalesStatusIdByName($conn, 'Approved');
     if (!$status_id) {
@@ -322,31 +329,79 @@ function approveSalesDelivery($conn, $sales_delivery_id, $input, $username, $com
     $now   = date('Y-m-d H:i:s');
     $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_delivery
-            SET status_id = '$status_id', approved_by = '$username', approved_at = '$now', updated_by = '$username', updated_at = '$now'
-            WHERE id = '$sales_delivery_id' AND company_id = '$company_id'")) {
+    $conn->begin_transaction();
+    try {
+        if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".sales_delivery
+                SET status_id = '$status_id', approved_by = '$username', approved_at = '$now', updated_by = '$username', updated_at = '$now'
+                WHERE id = '$sales_delivery_id' AND company_id = '$company_id'")) {
+            throw new Exception(mysqli_error($conn));
+        }
+
+        // P0-3: approving a Surat Jalan now draws stock out FIFO from the
+        // matching product's QC-passed lots. Items only match product-by-name
+        // (P0-6 is a separate, unresolved gap) and a stock shortfall never
+        // blocks the approval — both are logged to the audit trail instead.
+        if (!assertWarehouseSyncNotAlreadyApplied($conn, $company_id, 'sales_delivery', $sales_delivery_id)) {
+            throw new Exception('Warehouse stock for this delivery was already posted');
+        }
+
+        $items_result = mysqli_query($conn, "SELECT product_name, quantity FROM " . APP_SCHEMA . ".sales_delivery_item
+                WHERE sales_delivery_id = '$sales_delivery_id' AND deleted_at IS NULL");
+        $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
+
+        $unmatched  = [];
+        $shortfalls = [];
+        foreach ($items as $item) {
+            $product_id = findProductIdByName($conn, $company_id, $item['product_name']);
+            if (!$product_id) {
+                $unmatched[] = $item['product_name'];
+                continue;
+            }
+            $result = deliverWarehouseStockOutFifo(
+                $conn, $company_id, $username, $product_id, $item['quantity'], $sales_delivery['delivery_date'],
+                'sales_delivery', $sales_delivery_id,
+                "Sales Delivery {$sales_delivery['do_display_number']}"
+            );
+            if ($result['shortfall'] > 0) {
+                $shortfalls[] = "{$item['product_name']} (kurang {$result['shortfall']})";
+            }
+        }
+
+        if (!empty($unmatched)) {
+            insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'warehouse_sync_partial', $username,
+                'Produk tidak ditemukan di master produk, stok tidak otomatis berkurang untuk: ' . implode(', ', $unmatched));
+        }
+        if (!empty($shortfalls)) {
+            insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'warehouse_sync_shortfall', $username,
+                'Stok gudang tidak cukup untuk: ' . implode(', ', $shortfalls));
+        }
+
         insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'approved', $username, $notes);
 
-        $approver_name = resolveDisplayName($conn, $username);
-        $detail_link   = rtrim(APPROVAL_BASE_URL, '/') . '/sales/sales-delivery/' . $sales_delivery_id;
-
-        notify($conn, [
-            'company_id'         => $company_id,
-            'type'               => 'approval_approved',
-            'source_module'      => 'sales_delivery',
-            'source_document_id' => $sales_delivery_id,
-            'title'              => 'Sales Delivery Disetujui',
-            'body'               => "Dokumen Sales Delivery *{$sales_delivery['do_display_number']}* telah *disetujui* oleh $approver_name pada " . formatIndonesianDate($now) . ', ' . date('H:i', strtotime($now)) . " WIB.\n\n" .
-                                     "Customer: {$sales_delivery['customer_name']}\n\n" .
-                                     "Lihat detail dokumen pada link berikut:\n$detail_link",
-            'created_by'         => $username,
-            'recipients'         => [$sales_delivery['created_by']],
-        ]);
-
-        jsonResponse(200, 'Sales delivery approved successfully');
-    } else {
-        jsonResponse(500, 'Failed to approve sales delivery', safeDbError($conn));
+        $conn->commit();
+    } catch (Exception $e) {
+        $conn->rollback();
+        jsonResponse(500, 'Failed to approve sales delivery', safeErrorResponse($e));
+        return;
     }
+
+    $approver_name = resolveDisplayName($conn, $username);
+    $detail_link   = rtrim(APPROVAL_BASE_URL, '/') . '/sales/sales-delivery/' . $sales_delivery_id;
+
+    notify($conn, [
+        'company_id'         => $company_id,
+        'type'               => 'approval_approved',
+        'source_module'      => 'sales_delivery',
+        'source_document_id' => $sales_delivery_id,
+        'title'              => 'Sales Delivery Disetujui',
+        'body'               => "Dokumen Sales Delivery *{$sales_delivery['do_display_number']}* telah *disetujui* oleh $approver_name pada " . formatIndonesianDate($now) . ', ' . date('H:i', strtotime($now)) . " WIB.\n\n" .
+                                 "Customer: {$sales_delivery['customer_name']}\n\n" .
+                                 "Lihat detail dokumen pada link berikut:\n$detail_link",
+        'created_by'         => $username,
+        'recipients'         => [$sales_delivery['created_by']],
+    ]);
+
+    jsonResponse(200, 'Sales delivery approved successfully');
 }
 
 function rejectSalesDelivery($conn, $sales_delivery_id, $input, $username, $company_id) {

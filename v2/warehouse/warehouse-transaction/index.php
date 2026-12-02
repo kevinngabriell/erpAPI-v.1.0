@@ -3,39 +3,7 @@
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/notification.php';
-
-const WAREHOUSE_TRANSACTION_TYPES = ['stock_in', 'stock_out', 'adjustment', 'transfer'];
-
-// stock_in/stock_out apply a fixed sign to a positive quantity; adjustment/
-// transfer apply the caller-supplied quantity as-is (already signed) — a
-// transfer is just two items in one transaction, a negative entry at the
-// source lot and a positive entry at the destination lot.
-function warehouseLotDelta(string $transaction_type, string $quantity): string {
-    return match ($transaction_type) {
-        'stock_in'  => ltrim($quantity, '-'),
-        'stock_out' => bcmul(ltrim($quantity, '-'), '-1', 2),
-        default     => $quantity,
-    };
-}
-
-function applyWarehouseLotDelta($conn, $warehouse_lot_id, string $delta, $username, $company_id) {
-    $warehouse_lot_id_sql = mysqli_real_escape_string($conn, $warehouse_lot_id);
-    $now                  = date('Y-m-d H:i:s');
-
-    $lot_result = mysqli_query($conn, "SELECT product_id, location_id FROM " . APP_SCHEMA . ".warehouse_lot 
-        WHERE id = '$warehouse_lot_id_sql' AND company_id = '$company_id' LIMIT 1");
-    $lot        = $lot_result ? mysqli_fetch_assoc($lot_result) : null;
-    if (!$lot) return null;
-
-    mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot
-        SET end_balance = end_balance + ($delta), updated_by = '$username', updated_at = '$now'
-        WHERE id = '$warehouse_lot_id_sql' AND company_id = '$company_id' AND end_balance + ($delta) >= 0");
-    if (mysqli_affected_rows($conn) === 0) {
-        throw new Exception("Insufficient stock for lot $warehouse_lot_id");
-    }
-
-    return $lot;
-}
+require_once __DIR__ . '/../../helpers/warehouse_stock.php';
 
 function getAllWarehouseTransactions($conn, $company_id, $params) {
     $page   = max(1, (int)($params['page']  ?? 1));
