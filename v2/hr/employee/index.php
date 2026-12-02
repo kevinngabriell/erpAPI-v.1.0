@@ -2,6 +2,9 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/audit_log.php';
+require_once __DIR__ . '/../../helpers/notification.php';
 
 const EMPLOYEE_ACCOUNT_STATUSES = ['pending', 'waiting_payment', 'verified', 'suspended', 'disabled', 'rejected'];
 
@@ -111,22 +114,140 @@ function getDetailEmployee($conn, $user_id, $company_id) {
     jsonResponse(200, 'Employee found', $employee);
 }
 
+// A pending employee is one who self-registered with the company_code but
+// hasn't been let in yet (see auth/register.php: second+ user in a company
+// always lands here). Approve flips them to 'verified' so they can log in;
+// reject closes the request out. Either way it's a one-time decision — only
+// 'pending' accounts are eligible, so this can't be used to re-approve
+// someone an owner has since suspended/disabled.
+function approveEmployee($conn, $user_id, $username, $company_id) {
+    $user_id = mysqli_real_escape_string($conn, $user_id);
+    $app_id  = mysqli_real_escape_string($conn, APP_ID);
+
+    $check = mysqli_query($conn, "SELECT account_status FROM " . CORE_SCHEMA . ".app_user
+        WHERE user_id = '$user_id' AND company_id = '$company_id' AND app_id = '$app_id' LIMIT 1");
+    if (!$check || mysqli_num_rows($check) === 0) {
+        jsonResponse(404, 'Employee not found');
+        return;
+    }
+    if (mysqli_fetch_assoc($check)['account_status'] !== 'pending') {
+        jsonResponse(409, 'Only pending accounts can be approved');
+        return;
+    }
+
+    $now = date('Y-m-d H:i:s');
+    if (mysqli_query($conn, "UPDATE " . CORE_SCHEMA . ".app_user
+            SET account_status = 'verified', approved_by_user_id = '$username', approved_at = '$now',
+                updated_by = '$username', updated_at = '$now'
+            WHERE user_id = '$user_id' AND company_id = '$company_id'")) {
+        insertAuditLog($conn, $company_id, 'employee', $user_id, 'approved', $username);
+
+        $approver_name = resolveDisplayName($conn, $username);
+        notify($conn, [
+            'company_id'         => $company_id,
+            'type'               => 'approval_approved',
+            'source_module'      => 'employee',
+            'source_document_id' => $user_id,
+            'title'              => 'Akun Kamu Disetujui',
+            'body'               => "Akun kamu telah disetujui oleh $approver_name. Kamu sekarang bisa login dan mulai menggunakan Aluria.",
+            'created_by'         => $username,
+            'recipients'         => [$user_id],
+        ]);
+
+        jsonResponse(200, 'Employee approved successfully');
+    } else {
+        jsonResponse(500, 'Failed to approve employee', safeDbError($conn));
+    }
+}
+
+function rejectEmployee($conn, $user_id, $input, $username, $company_id) {
+    $user_id = mysqli_real_escape_string($conn, $user_id);
+    $app_id  = mysqli_real_escape_string($conn, APP_ID);
+
+    $check = mysqli_query($conn, "SELECT account_status FROM " . CORE_SCHEMA . ".app_user
+        WHERE user_id = '$user_id' AND company_id = '$company_id' AND app_id = '$app_id' LIMIT 1");
+    if (!$check || mysqli_num_rows($check) === 0) {
+        jsonResponse(404, 'Employee not found');
+        return;
+    }
+    if (mysqli_fetch_assoc($check)['account_status'] !== 'pending') {
+        jsonResponse(409, 'Only pending accounts can be rejected');
+        return;
+    }
+
+    $now   = date('Y-m-d H:i:s');
+    $notes = isset($input['notes']) && trim($input['notes']) !== '' ? trim($input['notes']) : null;
+
+    if (mysqli_query($conn, "UPDATE " . CORE_SCHEMA . ".app_user
+            SET account_status = 'rejected', updated_by = '$username', updated_at = '$now'
+            WHERE user_id = '$user_id' AND company_id = '$company_id'")) {
+        insertAuditLog($conn, $company_id, 'employee', $user_id, 'rejected', $username, $notes);
+
+        $rejector_name = resolveDisplayName($conn, $username);
+        $reason_text   = $notes ? " Alasan: $notes." : '';
+        notify($conn, [
+            'company_id'         => $company_id,
+            'type'               => 'approval_rejected',
+            'source_module'      => 'employee',
+            'source_document_id' => $user_id,
+            'title'              => 'Pendaftaran Akun Ditolak',
+            'body'               => "Pendaftaran akun kamu ditolak oleh $rejector_name.$reason_text",
+            'created_by'         => $username,
+            'recipients'         => [$user_id],
+        ]);
+
+        jsonResponse(200, 'Employee rejected successfully');
+    } else {
+        jsonResponse(500, 'Failed to reject employee', safeDbError($conn));
+    }
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
-$authUser   = requireAuth();
-$method     = $_SERVER['REQUEST_METHOD'];
-$company_id = $authUser['company_id'] ?? null;
+$authUser    = requireAuth();
+$method      = $_SERVER['REQUEST_METHOD'];
+$company_id  = $authUser['company_id'] ?? null;
+$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
     exit;
 }
 
-$user_id = !empty($action) ? $action : null;
+$user_id    = !empty($action) ? $action : null;
+$sub_action = $parts[4] ?? '';
 
 try {
     $conn = getConn();
     $company_id = mysqli_real_escape_string($conn, $company_id);
+    $username   = mysqli_real_escape_string($conn, $username);
+
+    if ($user_id && $sub_action !== '') {
+        $input = in_array($method, ['POST', 'PUT', 'PATCH'])
+            ? (json_decode(file_get_contents('php://input'), true) ?? [])
+            : [];
+
+        switch ($sub_action) {
+            case 'approve':
+                if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $app_role_id, 'settings.users.set_status')) {
+                    jsonResponse(403, 'You do not have permission to approve employees');
+                }
+                approveEmployee($conn, $user_id, $username, $company_id);
+                break;
+            case 'reject':
+                if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+                if (!userHasPermission($conn, $app_role_id, 'settings.users.set_status')) {
+                    jsonResponse(403, 'You do not have permission to reject employees');
+                }
+                rejectEmployee($conn, $user_id, $input, $username, $company_id);
+                break;
+            default:
+                jsonResponse(404, 'Route not found');
+        }
+        return;
+    }
 
     if ($method !== 'GET') {
         methodNotAllowed(['GET']);

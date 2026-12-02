@@ -211,6 +211,11 @@ switch ($module) {
         require __DIR__ . '/audit/audit-log/index.php';
         break;
 
+    // ── Pushed content (Movira-managed surveys/banners/announcements) ───────
+    case 'content':
+        require __DIR__ . '/content/index.php';
+        break;
+
     // ── Notification ─────────────────────────────────────────────────────────
     case 'notification':
         require __DIR__ . '/notification/index.php';
