@@ -48,6 +48,10 @@ switch ($module) {
         require __DIR__ . '/profile/index.php';
         break;
 
+    case 'company':
+        require __DIR__ . '/company/index.php';
+        break;
+
     case 'subscription':
         if ($action === 'webhook') {
             require __DIR__ . '/subscription/webhook.php';
