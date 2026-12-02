@@ -30,8 +30,16 @@ function calculatePurchaseInvoiceTotal($conn, $purchase_invoice_id) {
 // approved. No inventory/COGS layer exists yet, so this posts straight to a default
 // expense account. Skips (never blocks approval, never guesses an account) if the
 // company hasn't configured its default payable/purchase-expense accounts yet.
-function postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id, $total_invoice, $transaction_date, $username) {
+//
+// $total_invoice is in the invoice's own currency (e.g. USD); $kurs is the exchange
+// rate to IDR stored on the invoice (NULL/1 for IDR invoices). The journal is always
+// posted in IDR — posting the foreign-currency figure directly understates/overstates
+// Hutang Usaha and every report that reads from it (P0-1).
+function postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id, $total_invoice, $kurs, $transaction_date, $username) {
     if ($total_invoice <= 0) return;
+
+    $kurs = ($kurs !== null && (float)$kurs > 0) ? (float)$kurs : 1.0;
+    $total_invoice_idr = roundMoneyHalfUp(bcmul((string)$total_invoice, (string)$kurs, 6), 2);
 
     $expense_account = getDefaultAccountCode($conn, $company_id, 'is_default_purchase_expense');
     $payable_account  = getDefaultAccountCode($conn, $company_id, 'is_default_payable');
@@ -42,10 +50,14 @@ function postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id
         return;
     }
 
-    postGeneralJournalEntry($conn, $company_id, substr($transaction_date, 0, 10), "Pengakuan hutang - purchase_invoice $purchase_invoice_id",
+    $memo = $kurs !== 1.0
+        ? "Pengakuan hutang - purchase_invoice $purchase_invoice_id (valas $total_invoice @ kurs $kurs)"
+        : "Pengakuan hutang - purchase_invoice $purchase_invoice_id";
+
+    postGeneralJournalEntry($conn, $company_id, substr($transaction_date, 0, 10), $memo,
         'purchase_invoice', $purchase_invoice_id, [
-            ['account_code_id' => $expense_account['id'], 'amount' => $total_invoice],
-            ['account_code_id' => $payable_account['id'], 'amount' => $total_invoice],
+            ['account_code_id' => $expense_account['id'], 'amount' => $total_invoice_idr],
+            ['account_code_id' => $payable_account['id'], 'amount' => $total_invoice_idr],
         ], $username);
 }
 
@@ -322,7 +334,7 @@ function deletePurchaseInvoice($conn, $purchase_invoice_id, $username, $company_
 
 function approvePurchaseInvoice($conn, $purchase_invoice_id, $input, $username, $company_id) {
     $purchase_invoice_id = mysqli_real_escape_string($conn, $purchase_invoice_id);
-    $check = mysqli_query($conn, "SELECT pi.invoice_display_number, pi.supplier_id, pi.created_by, ps.status_name
+    $check = mysqli_query($conn, "SELECT pi.invoice_display_number, pi.supplier_id, pi.created_by, pi.kurs, ps.status_name
             FROM " . APP_SCHEMA . ".purchase_invoice pi
             LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = pi.status_id
             WHERE pi.id = '$purchase_invoice_id' AND pi.company_id = '$company_id' AND pi.deleted_at IS NULL LIMIT 1");
@@ -355,7 +367,7 @@ function approvePurchaseInvoice($conn, $purchase_invoice_id, $input, $username, 
 
         $total_invoice = calculatePurchaseInvoiceTotal($conn, $purchase_invoice_id);
         seedFinancePaymentBaseline($conn, $company_id, $purchase_invoice['invoice_display_number'], $total_invoice, null, $purchase_invoice['supplier_id'], $username);
-        postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id, $total_invoice, $now, $username);
+        postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id, $total_invoice, $purchase_invoice['kurs'] ?? null, $now, $username);
 
         $conn->commit();
     } catch (Exception $e) {

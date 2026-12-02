@@ -465,12 +465,23 @@ function deleteFinancePayment($conn, $finance_payment_id, $username, $company_id
 // once a payment is fully approved. Skips (never blocks the approval, never guesses
 // an account) if the payment has no bank_account_id, that bank has no mapped
 // account_code_id, or the relevant default receivable/payable account is missing.
-function postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $paid_amount, $customer_id, $supplier_id, $bank_account_id, $transaction_date, $username) {
+//
+// $paid_amount is in the invoice's own currency (e.g. USD, per how this module stores
+// payments against valas invoices); $exchange_rate is the kurs the payment itself was
+// made at. The journal is always posted in IDR — posting the foreign-currency figure
+// directly under/overstates the bank and receivable/payable accounts (P0-1). Realized
+// FX gain/loss (kurs at invoice time vs kurs at payment time) is not split into a
+// separate selisih-kurs account yet; the bank and receivable/payable legs both use the
+// payment's own kurs so the entry still balances.
+function postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $paid_amount, $exchange_rate, $customer_id, $supplier_id, $bank_account_id, $transaction_date, $username) {
     if (bccomp($paid_amount, '0', 2) <= 0) return;
     if (!$bank_account_id) {
         insertAuditLog($conn, $company_id, 'general_journal', $finance_payment_id, 'gl_posting_skipped', $username, 'payment has no bank_account_id');
         return;
     }
+
+    $kurs = ($exchange_rate !== null && (float)$exchange_rate > 0) ? (float)$exchange_rate : 1.0;
+    $paid_amount_idr = roundMoneyHalfUp(bcmul((string)$paid_amount, (string)$kurs, 6), 2);
 
     $bank_result = mysqli_query($conn, "SELECT account_code_id FROM " . APP_SCHEMA . ".bank_account WHERE id = '$bank_account_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     $bank        = $bank_result ? mysqli_fetch_assoc($bank_result) : null;
@@ -488,8 +499,8 @@ function postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $
         }
         postGeneralJournalEntry($conn, $company_id, substr($transaction_date, 0, 10), "Pelunasan piutang - finance_payment $finance_payment_id",
             'finance_payment', $finance_payment_id, [
-                ['account_code_id' => $bank_account_code_id, 'amount' => $paid_amount],
-                ['account_code_id' => $receivable_account['id'], 'amount' => bcmul($paid_amount, '-1', 2)],
+                ['account_code_id' => $bank_account_code_id, 'amount' => $paid_amount_idr],
+                ['account_code_id' => $receivable_account['id'], 'amount' => bcmul((string)$paid_amount_idr, '-1', 2)],
             ], $username);
     } elseif ($supplier_id) {
         $payable_account = getDefaultAccountCode($conn, $company_id, 'is_default_payable');
@@ -499,8 +510,8 @@ function postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $
         }
         postGeneralJournalEntry($conn, $company_id, substr($transaction_date, 0, 10), "Pelunasan hutang - finance_payment $finance_payment_id",
             'finance_payment', $finance_payment_id, [
-                ['account_code_id' => $payable_account['id'], 'amount' => bcmul($paid_amount, '-1', 2)],
-                ['account_code_id' => $bank_account_code_id, 'amount' => bcmul($paid_amount, '-1', 2)],
+                ['account_code_id' => $payable_account['id'], 'amount' => bcmul((string)$paid_amount_idr, '-1', 2)],
+                ['account_code_id' => $bank_account_code_id, 'amount' => bcmul((string)$paid_amount_idr, '-1', 2)],
             ], $username);
     }
 }
@@ -508,7 +519,7 @@ function postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $
 function approveFinancePayment($conn, $finance_payment_id, $input, $username, $app_role_id, $company_id) {
     $finance_payment_id = mysqli_real_escape_string($conn, $finance_payment_id);
 
-    $doc_check = mysqli_query($conn, "SELECT invoice_number, created_by, paid_amount, customer_id, supplier_id, bank_account_id, payment_date
+    $doc_check = mysqli_query($conn, "SELECT invoice_number, created_by, paid_amount, exchange_rate, customer_id, supplier_id, bank_account_id, payment_date
             FROM " . APP_SCHEMA . ".finance_payment WHERE id = '$finance_payment_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
     $doc       = $doc_check ? mysqli_fetch_assoc($doc_check) : null;
 
@@ -530,7 +541,7 @@ function approveFinancePayment($conn, $finance_payment_id, $input, $username, $a
             if ($doc) {
                 $settlement_date = $doc['payment_date'] ?? date('Y-m-d H:i:s');
                 $paid_amount = mysqli_real_escape_string($conn, (string)$doc['paid_amount']);
-                postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $paid_amount,
+                postFinancePaymentSettlement($conn, $company_id, $finance_payment_id, $paid_amount, $doc['exchange_rate'] ?? null,
                     $doc['customer_id'], $doc['supplier_id'], $doc['bank_account_id'], $settlement_date, $username);
             }
         }
