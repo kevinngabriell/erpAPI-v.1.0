@@ -17,7 +17,11 @@ use PhpOffice\PhpWord\PhpWord;
 // $default_qc_hold (the document-level qc_hold) as its QC state. When lots are
 // given, their quantities must sum exactly to $item_quantity — otherwise stock
 // posted at approve time silently wouldn't match what was actually received.
-function validateAndBuildPurchaseReceiveLots($lots_input, $item_quantity, $default_qc_hold) {
+// $qc_hold_enabled is the company's warehouse-setting toggle (v58) — when false,
+// every row is forced to qc_hold = 0 regardless of what the request sent, so a
+// company that turned QC hold off can never end up with a held lot even via an
+// older/unaware client that still sends qc_hold: true.
+function validateAndBuildPurchaseReceiveLots($lots_input, $item_quantity, $default_qc_hold, $qc_hold_enabled = true) {
     $rows = [];
     if (is_array($lots_input) && count($lots_input) > 0) {
         $sum = '0';
@@ -30,16 +34,25 @@ function validateAndBuildPurchaseReceiveLots($lots_input, $item_quantity, $defau
             $rows[] = [
                 'lot_number' => (isset($lot['lot_number']) && trim((string)$lot['lot_number']) !== '') ? trim((string)$lot['lot_number']) : null,
                 'quantity'   => $qty,
-                'qc_hold'    => !empty($lot['qc_hold']) ? 1 : 0,
+                'qc_hold'    => ($qc_hold_enabled && !empty($lot['qc_hold'])) ? 1 : 0,
             ];
         }
         if (bccomp($sum, (string)$item_quantity, 3) !== 0) {
             throw new Exception("items.lots quantity total ($sum) must equal item quantity ($item_quantity)");
         }
     } else {
-        $rows[] = ['lot_number' => null, 'quantity' => (string)$item_quantity, 'qc_hold' => !empty($default_qc_hold) ? 1 : 0];
+        $rows[] = ['lot_number' => null, 'quantity' => (string)$item_quantity, 'qc_hold' => ($qc_hold_enabled && !empty($default_qc_hold)) ? 1 : 0];
     }
     return $rows;
+}
+
+// Reads the company's QC-hold toggle (warehouse_company_setting, v58). No row
+// means the default — enabled — so every company's behavior is unchanged until
+// they explicitly turn it off.
+function isQcHoldEnabledForCompany($conn, $company_id) {
+    $result = mysqli_query($conn, "SELECT qc_hold_enabled FROM " . APP_SCHEMA . ".warehouse_company_setting WHERE company_id = '$company_id' LIMIT 1");
+    if (!$result || mysqli_num_rows($result) === 0) return true;
+    return (bool)(int)mysqli_fetch_assoc($result)['qc_hold_enabled'];
 }
 
 function insertPurchaseReceiveItemLots($conn, $purchase_receive_item_id, $rows, $username, $now) {
@@ -145,7 +158,8 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
         return;
     }
 
-    $qc_hold = !empty($input['qc_hold']) ? 1 : 0;
+    $qc_hold_enabled = isQcHoldEnabledForCompany($conn, $company_id);
+    $qc_hold = ($qc_hold_enabled && !empty($input['qc_hold'])) ? 1 : 0;
 
     foreach ($input['items'] as $item) {
         $item_required = ['product_name', 'quantity', 'packaging_size', 'unit_price'];
@@ -156,7 +170,7 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
             }
         }
         try {
-            validateAndBuildPurchaseReceiveLots($item['lots'] ?? null, $item['quantity'], $qc_hold);
+            validateAndBuildPurchaseReceiveLots($item['lots'] ?? null, $item['quantity'], $qc_hold, $qc_hold_enabled);
         } catch (Exception $e) {
             jsonResponse(400, $e->getMessage());
             return;
@@ -225,7 +239,7 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
                 throw new Exception(mysqli_error($conn));
             }
 
-            $lot_rows = validateAndBuildPurchaseReceiveLots($item['lots'] ?? null, $quantity, $qc_hold);
+            $lot_rows = validateAndBuildPurchaseReceiveLots($item['lots'] ?? null, $quantity, $qc_hold, $qc_hold_enabled);
             insertPurchaseReceiveItemLots($conn, $item_id, $lot_rows, $username, $now);
         }
 
@@ -335,7 +349,8 @@ function updatePurchaseReceive($conn, $purchase_receive_id, $input, $username, $
     }
 
     if (isset($input['qc_hold'])) {
-        $updates[] = "qc_hold = " . (!empty($input['qc_hold']) ? 1 : 0);
+        $qc_hold_enabled = isQcHoldEnabledForCompany($conn, $company_id);
+        $updates[] = "qc_hold = " . (($qc_hold_enabled && !empty($input['qc_hold'])) ? 1 : 0);
     }
 
     if (empty($updates)) {

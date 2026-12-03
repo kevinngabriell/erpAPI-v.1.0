@@ -121,7 +121,7 @@ function updatePurchaseReceiveItem($conn, $purchase_receive_id, $purchase_receiv
             $effective_quantity  = $qty_result ? mysqli_fetch_assoc($qty_result)['quantity'] : 0;
         }
         try {
-            $lot_rows = validateAndBuildPurchaseReceiveLots($input['lots'], $effective_quantity, 0);
+            $lot_rows = validateAndBuildPurchaseReceiveLots($input['lots'], $effective_quantity, 0, isQcHoldEnabledForCompany($conn, $company_id));
         } catch (Exception $e) {
             jsonResponse(400, $e->getMessage());
             return;
