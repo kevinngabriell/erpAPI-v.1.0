@@ -50,9 +50,7 @@ function validateAndBuildPurchaseReceiveLots($lots_input, $item_quantity, $defau
 // means the default — enabled — so every company's behavior is unchanged until
 // they explicitly turn it off.
 function isQcHoldEnabledForCompany($conn, $company_id) {
-    $result = mysqli_query($conn, "SELECT qc_hold_enabled FROM " . APP_SCHEMA . ".warehouse_company_setting WHERE company_id = '$company_id' LIMIT 1");
-    if (!$result || mysqli_num_rows($result) === 0) return true;
-    return (bool)(int)mysqli_fetch_assoc($result)['qc_hold_enabled'];
+    return getWarehouseCompanySetting($conn, $company_id)['qc_hold_enabled'];
 }
 
 function insertPurchaseReceiveItemLots($conn, $purchase_receive_item_id, $rows, $username, $now) {
@@ -428,59 +426,66 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
             throw new Exception(mysqli_error($conn));
         }
 
-        // P0-3: approving a receive now opens warehouse lots and posts a
+        // P0-3: approving a receive normally opens warehouse lots and posts a
         // stock_in automatically — items only match product-by-name (P0-6
         // is a separate, unresolved gap), so unmatched items are skipped and
-        // noted in the audit log rather than blocking the approval.
-        if (!assertWarehouseSyncNotAlreadyApplied($conn, $company_id, 'purchase_receive', $purchase_receive_id)) {
-            throw new Exception('Warehouse stock for this receive was already posted');
-        }
-
-        $items_result = mysqli_query($conn, "SELECT id, product_name, quantity FROM " . APP_SCHEMA . ".purchase_receive_item
-                WHERE purchase_receive_id = '$purchase_receive_id' AND deleted_at IS NULL");
-        $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
-
-        // Each PO item line can be split across several physical LOTs (e.g.
-        // 1000kg arriving as 10 x 100kg drums, each with its own supplier
-        // batch number and its own QC outcome). warehouse_transaction has a
-        // UNIQUE(company_id, source_module, source_document_id), so this
-        // document can only ever own ONE transaction row — every LOT opened
-        // here is posted as one line item of that single transaction, not as
-        // separate transactions per LOT (or per item).
-        $unmatched        = [];
-        $stock_in_items   = [];
-        foreach ($items as $item) {
-            $product_id = findProductIdByName($conn, $company_id, $item['product_name']);
-            if (!$product_id) {
-                $unmatched[] = $item['product_name'];
-                continue;
+        // noted in the audit log rather than blocking the approval. v59: a
+        // company can turn this off and post the stock_in itself afterward
+        // through the manual Stock In page instead.
+        if (getWarehouseCompanySetting($conn, $company_id)['auto_stock_in_enabled']) {
+            if (!assertWarehouseSyncNotAlreadyApplied($conn, $company_id, 'purchase_receive', $purchase_receive_id)) {
+                throw new Exception('Warehouse stock for this receive was already posted');
             }
 
-            $lots = getPurchaseReceiveItemLots($conn, $item['id']);
-            foreach ($lots as $lot) {
-                $qc_status        = !empty($lot['qc_hold']) ? 'hold' : 'passed';
-                $warehouse_lot_id = createWarehouseLotRecord(
-                    $conn, $company_id, $username, $product_id, $purchase_receive['location_id'],
-                    $purchase_receive['receiving_date'], $qc_status, 'purchase_receive', $purchase_receive_id,
-                    $lot['lot_number']
-                );
-                if ((float)$lot['quantity'] > 0) {
-                    $stock_in_items[] = ['warehouse_lot_id' => $warehouse_lot_id, 'product_id' => $product_id, 'quantity' => $lot['quantity']];
+            $items_result = mysqli_query($conn, "SELECT id, product_name, quantity FROM " . APP_SCHEMA . ".purchase_receive_item
+                    WHERE purchase_receive_id = '$purchase_receive_id' AND deleted_at IS NULL");
+            $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
+
+            // Each PO item line can be split across several physical LOTs (e.g.
+            // 1000kg arriving as 10 x 100kg drums, each with its own supplier
+            // batch number and its own QC outcome). warehouse_transaction has a
+            // UNIQUE(company_id, source_module, source_document_id), so this
+            // document can only ever own ONE transaction row — every LOT opened
+            // here is posted as one line item of that single transaction, not as
+            // separate transactions per LOT (or per item).
+            $unmatched        = [];
+            $stock_in_items   = [];
+            foreach ($items as $item) {
+                $product_id = findProductIdByName($conn, $company_id, $item['product_name']);
+                if (!$product_id) {
+                    $unmatched[] = $item['product_name'];
+                    continue;
+                }
+
+                $lots = getPurchaseReceiveItemLots($conn, $item['id']);
+                foreach ($lots as $lot) {
+                    $qc_status        = !empty($lot['qc_hold']) ? 'hold' : 'passed';
+                    $warehouse_lot_id = createWarehouseLotRecord(
+                        $conn, $company_id, $username, $product_id, $purchase_receive['location_id'],
+                        $purchase_receive['receiving_date'], $qc_status, 'purchase_receive', $purchase_receive_id,
+                        $lot['lot_number']
+                    );
+                    if ((float)$lot['quantity'] > 0) {
+                        $stock_in_items[] = ['warehouse_lot_id' => $warehouse_lot_id, 'product_id' => $product_id, 'quantity' => $lot['quantity']];
+                    }
                 }
             }
-        }
 
-        if (!empty($stock_in_items)) {
-            createWarehouseStockMovement(
-                $conn, $company_id, $username, $purchase_receive['receiving_date'], 'stock_in',
-                $stock_in_items, 'purchase_receive', $purchase_receive_id,
-                "Purchase Receive {$purchase_receive['po_display_number']}"
-            );
-        }
+            if (!empty($stock_in_items)) {
+                createWarehouseStockMovement(
+                    $conn, $company_id, $username, $purchase_receive['receiving_date'], 'stock_in',
+                    $stock_in_items, 'purchase_receive', $purchase_receive_id,
+                    "Purchase Receive {$purchase_receive['po_display_number']}"
+                );
+            }
 
-        if (!empty($unmatched)) {
-            insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'warehouse_sync_partial', $username,
-                'Produk tidak ditemukan di master produk, stok tidak otomatis bertambah untuk: ' . implode(', ', $unmatched));
+            if (!empty($unmatched)) {
+                insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'warehouse_sync_partial', $username,
+                    'Produk tidak ditemukan di master produk, stok tidak otomatis bertambah untuk: ' . implode(', ', $unmatched));
+            }
+        } else {
+            insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'warehouse_sync_skipped', $username,
+                'Stok masuk otomatis dimatikan untuk perusahaan ini — input stok secara manual lewat Stock In.');
         }
 
         insertAuditLog($conn, $company_id, 'purchase_receive', $purchase_receive_id, 'approved', $username, $notes);

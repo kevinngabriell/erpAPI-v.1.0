@@ -3,39 +3,36 @@
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
 require_once __DIR__ . '/../../helpers/permission.php';
+require_once __DIR__ . '/../../helpers/warehouse_stock.php';
 
-// Per-company on/off switch for the QC hold workflow (v58). A missing row means
-// every default is on, so reads never need to write a row first.
+// Per-company on/off switches (v58/v59). A missing row means every default is
+// on, so reads never need to write a row first.
 function getWarehouseSetting($conn, $company_id) {
-    $result = mysqli_query($conn, "SELECT qc_hold_enabled, fifo_enabled
-        FROM " . APP_SCHEMA . ".warehouse_company_setting WHERE company_id = '$company_id' LIMIT 1");
-    $row = $result && mysqli_num_rows($result) > 0 ? mysqli_fetch_assoc($result) : null;
-
-    jsonResponse(200, 'Warehouse setting found', [
-        'qc_hold_enabled' => $row ? (bool)(int)$row['qc_hold_enabled'] : true,
-        'fifo_enabled'    => $row ? (bool)(int)$row['fifo_enabled'] : true,
-    ]);
+    jsonResponse(200, 'Warehouse setting found', getWarehouseCompanySetting($conn, $company_id));
 }
 
 function updateWarehouseSetting($conn, $input, $username, $company_id) {
-    if (!array_key_exists('qc_hold_enabled', $input) && !array_key_exists('fifo_enabled', $input)) {
-        jsonResponse(400, 'qc_hold_enabled or fifo_enabled is required');
+    $fields = ['qc_hold_enabled', 'fifo_enabled', 'auto_stock_in_enabled'];
+    if (!array_intersect($fields, array_keys($input))) {
+        jsonResponse(400, 'qc_hold_enabled, fifo_enabled or auto_stock_in_enabled is required');
         return;
     }
 
-    $qc_hold_enabled = array_key_exists('qc_hold_enabled', $input) ? (int)(bool)$input['qc_hold_enabled'] : 1;
-    $fifo_enabled    = array_key_exists('fifo_enabled', $input) ? (int)(bool)$input['fifo_enabled'] : 1;
-    $now             = date('Y-m-d H:i:s');
+    $qc_hold_enabled       = array_key_exists('qc_hold_enabled', $input) ? (int)(bool)$input['qc_hold_enabled'] : 1;
+    $fifo_enabled          = array_key_exists('fifo_enabled', $input) ? (int)(bool)$input['fifo_enabled'] : 1;
+    $auto_stock_in_enabled = array_key_exists('auto_stock_in_enabled', $input) ? (int)(bool)$input['auto_stock_in_enabled'] : 1;
+    $now                   = date('Y-m-d H:i:s');
 
     $updates = [];
-    if (array_key_exists('qc_hold_enabled', $input)) $updates[] = "qc_hold_enabled = $qc_hold_enabled";
-    if (array_key_exists('fifo_enabled', $input))    $updates[] = "fifo_enabled = $fifo_enabled";
+    foreach (['qc_hold_enabled' => $qc_hold_enabled, 'fifo_enabled' => $fifo_enabled, 'auto_stock_in_enabled' => $auto_stock_in_enabled] as $field => $value) {
+        if (array_key_exists($field, $input)) $updates[] = "$field = $value";
+    }
     $updates[] = "updated_by = '$username'";
     $updates[] = "updated_at = '$now'";
 
     $sql = "INSERT INTO " . APP_SCHEMA . ".warehouse_company_setting
-            (company_id, qc_hold_enabled, fifo_enabled, created_by, created_at)
-            VALUES ('$company_id', $qc_hold_enabled, $fifo_enabled, '$username', '$now')
+            (company_id, qc_hold_enabled, fifo_enabled, auto_stock_in_enabled, created_by, created_at)
+            VALUES ('$company_id', $qc_hold_enabled, $fifo_enabled, $auto_stock_in_enabled, '$username', '$now')
             ON DUPLICATE KEY UPDATE " . implode(', ', $updates);
 
     if (mysqli_query($conn, $sql)) {

@@ -7,6 +7,19 @@
 
 const WAREHOUSE_TRANSACTION_TYPES = ['stock_in', 'stock_out', 'adjustment', 'transfer'];
 
+// Per-company on/off switches (v58/v59). No row means every default is on, so
+// a company's behavior never changes until it explicitly opts out.
+function getWarehouseCompanySetting($conn, $company_id) {
+    $result = mysqli_query($conn, "SELECT qc_hold_enabled, fifo_enabled, auto_stock_in_enabled
+        FROM " . APP_SCHEMA . ".warehouse_company_setting WHERE company_id = '$company_id' LIMIT 1");
+    $row = $result && mysqli_num_rows($result) > 0 ? mysqli_fetch_assoc($result) : null;
+    return [
+        'qc_hold_enabled'       => $row ? (bool)(int)$row['qc_hold_enabled'] : true,
+        'fifo_enabled'          => $row ? (bool)(int)$row['fifo_enabled'] : true,
+        'auto_stock_in_enabled' => $row ? (bool)(int)($row['auto_stock_in_enabled'] ?? 1) : true,
+    ];
+}
+
 // stock_in/stock_out apply a fixed sign to a positive quantity; adjustment/
 // transfer apply the caller-supplied quantity as-is (already signed) — a
 // transfer is just two items in one transaction, a negative entry at the

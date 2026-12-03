@@ -392,6 +392,8 @@ Soft-deletes the sales delivery (sets `deleted_at`) — it will no longer appear
 
 Approve a sales delivery. Server-side sets `status_id` to the `Approved` sales status, plus `approved_by`, `approved_at`. The client does not send `status_id`.
 
+When the company's `fifo_enabled` warehouse setting (`GET /api/v2/warehouse-setting`, v58/v59) is on (the default), approving also draws stock out FIFO from the matching product's QC-passed `warehouse_lot` rows (matched by exact, case-insensitive `product_name` — items are still free text, not a `product_id` relation) and posts a `stock_out` `warehouse_transaction`; a stock shortfall never blocks the approval, it's only logged to the audit trail (`warehouse_sync_shortfall`). When `fifo_enabled` is off, this step is skipped entirely (audit log `warehouse_sync_skipped`) — the warehouse team must post the `stock_out` themselves via `POST /api/v2/warehouse-transaction`, which already supports picking any lot manually.
+
 #### Path parameters
 
 | Parameter | Type | Description |

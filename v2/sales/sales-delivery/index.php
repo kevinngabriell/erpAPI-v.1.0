@@ -337,43 +337,52 @@ function approveSalesDelivery($conn, $sales_delivery_id, $input, $username, $com
             throw new Exception(mysqli_error($conn));
         }
 
-        // P0-3: approving a Surat Jalan now draws stock out FIFO from the
+        // P0-3: approving a Surat Jalan normally draws stock out FIFO from the
         // matching product's QC-passed lots. Items only match product-by-name
         // (P0-6 is a separate, unresolved gap) and a stock shortfall never
         // blocks the approval — both are logged to the audit trail instead.
-        if (!assertWarehouseSyncNotAlreadyApplied($conn, $company_id, 'sales_delivery', $sales_delivery_id)) {
-            throw new Exception('Warehouse stock for this delivery was already posted');
-        }
-
-        $items_result = mysqli_query($conn, "SELECT product_name, quantity FROM " . APP_SCHEMA . ".sales_delivery_item
-                WHERE sales_delivery_id = '$sales_delivery_id' AND deleted_at IS NULL");
-        $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
-
-        $unmatched  = [];
-        $shortfalls = [];
-        foreach ($items as $item) {
-            $product_id = findProductIdByName($conn, $company_id, $item['product_name']);
-            if (!$product_id) {
-                $unmatched[] = $item['product_name'];
-                continue;
+        // v59: a company can turn FIFO auto-consumption off and post the
+        // stock_out itself afterward through the manual Stock Out to Customer
+        // page instead (which already lets the user pick any lot manually —
+        // "auto-allocate" there is just a convenience button, never enforced).
+        if (getWarehouseCompanySetting($conn, $company_id)['fifo_enabled']) {
+            if (!assertWarehouseSyncNotAlreadyApplied($conn, $company_id, 'sales_delivery', $sales_delivery_id)) {
+                throw new Exception('Warehouse stock for this delivery was already posted');
             }
-            $result = deliverWarehouseStockOutFifo(
-                $conn, $company_id, $username, $product_id, $item['quantity'], $sales_delivery['delivery_date'],
-                'sales_delivery', $sales_delivery_id,
-                "Sales Delivery {$sales_delivery['do_display_number']}"
-            );
-            if ($result['shortfall'] > 0) {
-                $shortfalls[] = "{$item['product_name']} (kurang {$result['shortfall']})";
-            }
-        }
 
-        if (!empty($unmatched)) {
-            insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'warehouse_sync_partial', $username,
-                'Produk tidak ditemukan di master produk, stok tidak otomatis berkurang untuk: ' . implode(', ', $unmatched));
-        }
-        if (!empty($shortfalls)) {
-            insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'warehouse_sync_shortfall', $username,
-                'Stok gudang tidak cukup untuk: ' . implode(', ', $shortfalls));
+            $items_result = mysqli_query($conn, "SELECT product_name, quantity FROM " . APP_SCHEMA . ".sales_delivery_item
+                    WHERE sales_delivery_id = '$sales_delivery_id' AND deleted_at IS NULL");
+            $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
+
+            $unmatched  = [];
+            $shortfalls = [];
+            foreach ($items as $item) {
+                $product_id = findProductIdByName($conn, $company_id, $item['product_name']);
+                if (!$product_id) {
+                    $unmatched[] = $item['product_name'];
+                    continue;
+                }
+                $result = deliverWarehouseStockOutFifo(
+                    $conn, $company_id, $username, $product_id, $item['quantity'], $sales_delivery['delivery_date'],
+                    'sales_delivery', $sales_delivery_id,
+                    "Sales Delivery {$sales_delivery['do_display_number']}"
+                );
+                if ($result['shortfall'] > 0) {
+                    $shortfalls[] = "{$item['product_name']} (kurang {$result['shortfall']})";
+                }
+            }
+
+            if (!empty($unmatched)) {
+                insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'warehouse_sync_partial', $username,
+                    'Produk tidak ditemukan di master produk, stok tidak otomatis berkurang untuk: ' . implode(', ', $unmatched));
+            }
+            if (!empty($shortfalls)) {
+                insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'warehouse_sync_shortfall', $username,
+                    'Stok gudang tidak cukup untuk: ' . implode(', ', $shortfalls));
+            }
+        } else {
+            insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'warehouse_sync_skipped', $username,
+                'FIFO otomatis dimatikan untuk perusahaan ini — input stok keluar secara manual lewat Stock Out ke Customer.');
         }
 
         insertAuditLog($conn, $company_id, 'sales_delivery', $sales_delivery_id, 'approved', $username, $notes);
