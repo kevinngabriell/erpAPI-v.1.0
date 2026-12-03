@@ -204,6 +204,9 @@ switch ($module) {
     case 'warehouse-setting':
         require __DIR__ . '/warehouse/warehouse-setting/index.php';
         break;
+    case 'warehouse-summary':
+        require __DIR__ . '/warehouse/warehouse-summary/index.php';
+        break;
 
     // ── HR ───────────────────────────────────────────────────────────────────
     case 'salary-transaction':
