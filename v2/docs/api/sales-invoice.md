@@ -148,6 +148,7 @@ Create a new sales invoice together with its items. Server-side sets `status_id`
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | product_name | string | Yes | — |
+| product_id | string | No | Optional link to the product master (`GET /api/v2/product`). When provided, must reference an existing, non-deleted product in the same company; `product_name` is then overwritten with that product's current name |
 | quantity | number | Yes | — |
 | unit_price | number | Yes | — |
 | tax | number | No | Defaults to `0`. A **percentage** (e.g. `11` = 11%), not a rupiah amount — totals, AR and export compute `quantity × unit_price × (1 + tax/100)` |

@@ -173,6 +173,14 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
             jsonResponse(400, $e->getMessage());
             return;
         }
+        if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
+            $product_id_check = mysqli_real_escape_string($conn, $item['product_id']);
+            $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_check' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+            if (mysqli_num_rows($product_check) === 0) {
+                jsonResponse(404, 'Product not found');
+                return;
+            }
+        }
     }
 
     $purchase_order_id = mysqli_real_escape_string($conn, $input['purchase_order_id']);
@@ -229,9 +237,24 @@ function createPurchaseReceive($conn, $input, $username, $company_id) {
             $vat            = isset($item['vat']) && $item['vat'] !== '' ? mysqli_real_escape_string($conn, (string)$item['vat']) : '0';
             $total          = isset($item['total']) && $item['total'] !== '' ? mysqli_real_escape_string($conn, (string)$item['total']) : bcadd(roundMoneyHalfUp(bcmul($quantity, $unit_price, 6), 2), $vat, 2);
 
+            // product_id is optional; when provided it was already validated against
+            // this company's product master above, and the item's product_name is
+            // overwritten with the master's current name so the stored snapshot
+            // always matches the resolved product (P0-6).
+            $product_id_sql = 'NULL';
+            if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
+                $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
+                $product_row = mysqli_query($conn, "SELECT product_name FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_val' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+                $product_row = $product_row ? mysqli_fetch_assoc($product_row) : null;
+                if ($product_row) {
+                    $product_name    = mysqli_real_escape_string($conn, $product_row['product_name']);
+                    $product_id_sql  = "'$product_id_val'";
+                }
+            }
+
             $item_sql = "INSERT INTO " . APP_SCHEMA . ".purchase_receive_item
-                         (id, purchase_receive_id, product_name, quantity, packaging_size, unit_price, vat, total, created_by, created_at)
-                         VALUES ('$item_id', '$purchase_receive_id', '$product_name', $quantity, $packaging_size, $unit_price, $vat, $total, '$username', '$now')";
+                         (id, purchase_receive_id, product_name, product_id, quantity, packaging_size, unit_price, vat, total, created_by, created_at)
+                         VALUES ('$item_id', '$purchase_receive_id', '$product_name', $product_id_sql, $quantity, $packaging_size, $unit_price, $vat, $total, '$username', '$now')";
 
             if (!mysqli_query($conn, $item_sql)) {
                 throw new Exception(mysqli_error($conn));
@@ -437,7 +460,7 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
                 throw new Exception('Warehouse stock for this receive was already posted');
             }
 
-            $items_result = mysqli_query($conn, "SELECT id, product_name, quantity FROM " . APP_SCHEMA . ".purchase_receive_item
+            $items_result = mysqli_query($conn, "SELECT id, product_name, product_id, quantity FROM " . APP_SCHEMA . ".purchase_receive_item
                     WHERE purchase_receive_id = '$purchase_receive_id' AND deleted_at IS NULL");
             $items = $items_result ? mysqli_fetch_all($items_result, MYSQLI_ASSOC) : [];
 
@@ -451,7 +474,9 @@ function approvePurchaseReceive($conn, $purchase_receive_id, $input, $username, 
             $unmatched        = [];
             $stock_in_items   = [];
             foreach ($items as $item) {
-                $product_id = findProductIdByName($conn, $company_id, $item['product_name']);
+                // P0-6: prefer the item's own product_id when set; only fall back to
+                // the legacy product_name text-match for rows created before v60.
+                $product_id = $item['product_id'] ?: findProductIdByName($conn, $company_id, $item['product_name']);
                 if (!$product_id) {
                     $unmatched[] = $item['product_name'];
                     continue;

@@ -141,6 +141,7 @@ Create a new sales SPPB together with its items. Server-side sets `status_id` to
 | send_to_address | string | Yes | — |
 | send_date | string (date) | Yes | — |
 | product_name | string | Yes | — |
+| product_id | string | No | Optional link to the product master (`GET /api/v2/product`). When provided, must reference an existing, non-deleted product in the same company; `product_name` is then overwritten with that product's current name. Also accepted on `PUT` (items are fully replaced on update) |
 | quantity | number | Yes | — |
 | uom_id | string | Yes | Unit of measure ID |
 | description | string | No | — |
