@@ -27,8 +27,13 @@ function getAllPurchaseReceiveItems($conn, $purchase_receive_id, $company_id, $p
     $total        = $count_result ? (int)mysqli_fetch_assoc($count_result)['total'] : 0;
 
     if ($result && mysqli_num_rows($result) > 0) {
+        $items = mysqli_fetch_all($result, MYSQLI_ASSOC);
+        foreach ($items as &$item) {
+            $item['lots'] = getPurchaseReceiveItemLots($conn, $item['id']);
+        }
+        unset($item);
         jsonResponse(200, 'Purchase receive items found', [
-            'data'       => mysqli_fetch_all($result, MYSQLI_ASSOC),
+            'data'       => $items,
             'pagination' => [
                 'total'       => $total,
                 'page'        => $page,
@@ -66,7 +71,9 @@ function getDetailPurchaseReceiveItem($conn, $purchase_receive_id, $purchase_rec
         return;
     }
 
-    jsonResponse(200, 'Purchase receive item found', mysqli_fetch_assoc($result));
+    $item         = mysqli_fetch_assoc($result);
+    $item['lots'] = getPurchaseReceiveItemLots($conn, $item['id']);
+    jsonResponse(200, 'Purchase receive item found', $item);
 }
 
 function updatePurchaseReceiveItem($conn, $purchase_receive_id, $purchase_receive_item_id, $input, $username, $company_id) {
@@ -80,7 +87,8 @@ function updatePurchaseReceiveItem($conn, $purchase_receive_id, $purchase_receiv
         return;
     }
 
-    $updates = [];
+    $updates   = [];
+    $has_lots  = array_key_exists('lots', $input);
 
     if (isset($input['product_name'])) {
         $val = trim(mysqli_real_escape_string($conn, $input['product_name']));
@@ -95,19 +103,55 @@ function updatePurchaseReceiveItem($conn, $purchase_receive_id, $purchase_receiv
         }
     }
 
-    if (empty($updates)) {
+    if (empty($updates) && !$has_lots) {
         jsonResponse(400, 'No fields provided for update');
         return;
     }
 
     $now = date('Y-m-d H:i:s');
-    $updates[] = "updated_by = '$username'";
-    $updates[] = "updated_at = '$now'";
 
-    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_receive_item SET " . implode(', ', $updates) . " WHERE id = '$purchase_receive_item_id' AND purchase_receive_id = '$purchase_receive_id'")) {
+    $lot_rows = null;
+    if ($has_lots) {
+        // lots must sum to the item's quantity — the new quantity if this call
+        // is also correcting it, otherwise the quantity already on record.
+        if (isset($input['quantity']) && $input['quantity'] !== '') {
+            $effective_quantity = $input['quantity'];
+        } else {
+            $qty_result          = mysqli_query($conn, "SELECT quantity FROM " . APP_SCHEMA . ".purchase_receive_item WHERE id = '$purchase_receive_item_id' LIMIT 1");
+            $effective_quantity  = $qty_result ? mysqli_fetch_assoc($qty_result)['quantity'] : 0;
+        }
+        try {
+            $lot_rows = validateAndBuildPurchaseReceiveLots($input['lots'], $effective_quantity, 0, isQcHoldEnabledForCompany($conn, $company_id));
+        } catch (Exception $e) {
+            jsonResponse(400, $e->getMessage());
+            return;
+        }
+    }
+
+    if (!empty($updates)) {
+        $updates[] = "updated_by = '$username'";
+        $updates[] = "updated_at = '$now'";
+    }
+
+    $conn->begin_transaction();
+    try {
+        if (!empty($updates) && !mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_receive_item SET " . implode(', ', $updates) . " WHERE id = '$purchase_receive_item_id' AND purchase_receive_id = '$purchase_receive_id'")) {
+            throw new Exception(mysqli_error($conn));
+        }
+
+        if ($lot_rows !== null) {
+            if (!mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".purchase_receive_item_lot SET deleted_at = '$now'
+                    WHERE purchase_receive_item_id = '$purchase_receive_item_id' AND deleted_at IS NULL")) {
+                throw new Exception(mysqli_error($conn));
+            }
+            insertPurchaseReceiveItemLots($conn, $purchase_receive_item_id, $lot_rows, $username, $now);
+        }
+
+        $conn->commit();
         jsonResponse(200, 'Purchase receive item updated successfully');
-    } else {
-        jsonResponse(500, 'Failed to update purchase receive item', safeDbError($conn));
+    } catch (Exception $e) {
+        $conn->rollback();
+        jsonResponse(500, 'Failed to update purchase receive item', safeErrorResponse($e));
     }
 }
 

@@ -2,7 +2,7 @@
 
 require_once __DIR__ . '/whatsapp.php';
 
-const NOTIFICATION_ACTIONABLE_TYPES = ['approval_pending', 'approval_approved', 'approval_rejected', 'low_stock_alert'];
+const NOTIFICATION_ACTIONABLE_TYPES = ['approval_pending', 'approval_approved', 'approval_rejected', 'low_stock_alert', 'subscription_payment_stale'];
 const NOTIFICATION_WHATSAPP_ENABLED_KEY = 'notification.whatsapp.enabled';
 
 function resolveDisplayName($conn, $user_id) {
@@ -61,6 +61,21 @@ function resolveLowStockRecipients($conn, $company_id) {
             JOIN " . CORE_SCHEMA . ".app_role_permission arp ON arp.app_role_id = au.app_role_id
             JOIN " . CORE_SCHEMA . ".app_permission ap ON ap.permission_id = arp.permission_id
             WHERE au.company_id = '$company_id_sql' AND au.account_status = 'verified' AND ap.permission_key = 'warehouse.low_stock.view'");
+
+    return $result ? array_column(mysqli_fetch_all($result, MYSQLI_ASSOC), 'user_id') : [];
+}
+
+// Who to notify when a SumoPod payment is stuck pending past
+// STALE_PENDING_MINUTES (v2/subscription/reconcile.php) — same
+// permission-key-driven pattern as resolveLowStockRecipients() above.
+function resolveSubscriptionManageRecipients($conn, $company_id) {
+    $company_id_sql = mysqli_real_escape_string($conn, $company_id);
+
+    $result = mysqli_query($conn, "SELECT DISTINCT au.user_id
+            FROM " . CORE_SCHEMA . ".app_user au
+            JOIN " . CORE_SCHEMA . ".app_role_permission arp ON arp.app_role_id = au.app_role_id
+            JOIN " . CORE_SCHEMA . ".app_permission ap ON ap.permission_id = arp.permission_id
+            WHERE au.company_id = '$company_id_sql' AND au.account_status = 'verified' AND ap.permission_key = 'subscription.manage'");
 
     return $result ? array_column(mysqli_fetch_all($result, MYSQLI_ASSOC), 'user_id') : [];
 }

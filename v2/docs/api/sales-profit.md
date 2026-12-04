@@ -104,6 +104,7 @@ Create a new sales profit record together with its items. Server-side sets `stat
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | product_name | string | Yes | — |
+| product_id | string | No | Optional link to the product master (`GET /api/v2/product`). When provided, must reference an existing, non-deleted product in the same company; `product_name` is then overwritten with that product's current name |
 | quantity | number | Yes | — |
 | price | number | Yes | Sale price |
 | landed_cost | number | Yes | Landed cost of the item |
@@ -258,6 +259,7 @@ Update a sales profit record. Only send the fields you want to change. `status_i
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | product_name | string | Yes | — |
+| product_id | string | No | Optional link to the product master (`GET /api/v2/product`). When provided, must reference an existing, non-deleted product in the same company; `product_name` is then overwritten with that product's current name |
 | quantity | number | Yes | — |
 | price | number | Yes | Sale price |
 | landed_cost | number | Yes | Landed cost of the item |

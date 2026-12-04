@@ -30,6 +30,9 @@ List all warehouse lots belonging to the authenticated company.
 | limit | int | No | 10 | Items per page (max 100) |
 | product_id | string | No | — | Filter by `product_id` |
 | location_id | string | No | — | Filter by `location_id` |
+| qc_status | string | No | — | Filter by `qc_status` (`pending`, `passed`, `hold`) |
+| source_module | string | No | — | Filter by `source_module` (e.g. `purchase_receive`) |
+| source_document_id | string | No | — | Filter by `source_document_id` — e.g. combined with `source_module=purchase_receive`, lists the exact LOTs a given Purchase Receive opened on approval |
 
 #### Response `200 OK`
 
@@ -44,6 +47,7 @@ List all warehouse lots belonging to the authenticated company.
         "company_id": "b2c3d4e5-f6a7-4b5c-9d0e-1f2a3b4c5d6e",
         "location_id": "c3d4e5f6-a7b8-4c5d-0e1f-2a3b4c5d6e7f",
         "product_id": "d4e5f6a7-b8c9-4d5e-1f2a-3b4c5d6e7f8a",
+        "lot_number": "BATCH-2026-0042",
         "lot_date": "2026-07-01",
         "beginning_balance": 100,
         "end_balance": 80,
@@ -279,3 +283,4 @@ Soft-deletes the warehouse lot (sets `deleted_at`) — it will no longer appear 
 - On update, `location_id` is not re-validated for existence — it is only re-checked for emptiness (cleared to `null` if sent empty).
 - Unlike `finance-transaction` and `finance-payment`, this module does **not** write `audit_log` rows — the source file does not include the audit-log helper or call `insertAuditLog()` on create, update, or delete. There is no audit history to query for this module.
 - **`created_by` and `updated_by` are now resolved to the acting user's full name** (`"First Last"`, joined from the core user directory), on every endpoint that returns a warehouse lot (list, detail, and any nested items). Previously these fields held the raw user ID; there is no separate `*_id` field for them, the resolved name **is** the value. `updated_by` is `null` until the record has actually been updated; `created_by` can be `null` only if the creating user has since been deleted.
+- **`lot_number` is a free-text, nullable batch/LOT label** (v57 addendum) — no uniqueness constraint, since different suppliers may reuse the same code. LOTs opened automatically by Purchase Receive approval carry whatever `lot_number` was entered per LOT row on the receive (`items[].lots[].lot_number`, see `purchase-receive.md`); LOTs with no label (`null`) are shown as a FIFO ordinal ("LOT 1", "LOT 2"...) on the FE instead of the raw UUID.

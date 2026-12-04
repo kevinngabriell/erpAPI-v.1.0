@@ -48,6 +48,10 @@ switch ($module) {
         require __DIR__ . '/profile/index.php';
         break;
 
+    case 'company':
+        require __DIR__ . '/company/index.php';
+        break;
+
     case 'subscription':
         if ($action === 'webhook') {
             require __DIR__ . '/subscription/webhook.php';
@@ -197,6 +201,12 @@ switch ($module) {
     case 'stock-report':
         require __DIR__ . '/warehouse/stock-report/index.php';
         break;
+    case 'warehouse-setting':
+        require __DIR__ . '/warehouse/warehouse-setting/index.php';
+        break;
+    case 'warehouse-summary':
+        require __DIR__ . '/warehouse/warehouse-summary/index.php';
+        break;
 
     // ── HR ───────────────────────────────────────────────────────────────────
     case 'salary-transaction':
@@ -209,6 +219,11 @@ switch ($module) {
     // ── Audit ────────────────────────────────────────────────────────────────
     case 'audit-log':
         require __DIR__ . '/audit/audit-log/index.php';
+        break;
+
+    // ── Pushed content (Movira-managed surveys/banners/announcements) ───────
+    case 'content':
+        require __DIR__ . '/content/index.php';
         break;
 
     // ── Notification ─────────────────────────────────────────────────────────

@@ -159,6 +159,14 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
                 return;
             }
         }
+        if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
+            $product_id_check = mysqli_real_escape_string($conn, $item['product_id']);
+            $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_check' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+            if (mysqli_num_rows($product_check) === 0) {
+                jsonResponse(404, 'Product not found');
+                return;
+            }
+        }
     }
 
     $invoice_display_number = trim(mysqli_real_escape_string($conn, $input['invoice_display_number']));
@@ -224,9 +232,24 @@ function createSalesInvoice($conn, $input, $username, $company_id) {
             $unit_price   = mysqli_real_escape_string($conn, (string)$item['unit_price']);
             $tax          = isset($item['tax']) && $item['tax'] !== '' ? mysqli_real_escape_string($conn, (string)$item['tax']) : '0';
 
+            // product_id is optional; when provided it was already validated against
+            // this company's product master above, and the item's product_name is
+            // overwritten with the master's current name so the stored snapshot
+            // always matches the resolved product (P0-6).
+            $product_id_sql = 'NULL';
+            if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
+                $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
+                $product_row = mysqli_query($conn, "SELECT product_name FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_val' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+                $product_row = $product_row ? mysqli_fetch_assoc($product_row) : null;
+                if ($product_row) {
+                    $product_name    = mysqli_real_escape_string($conn, $product_row['product_name']);
+                    $product_id_sql  = "'$product_id_val'";
+                }
+            }
+
             $item_sql = "INSERT INTO " . APP_SCHEMA . ".sales_invoice_item
-                         (id, sales_invoice_id, product_name, quantity, unit_price, tax, created_by, created_at)
-                         VALUES ('$item_id', '$sales_invoice_id', '$product_name', $quantity, $unit_price, $tax, '$username', '$now')";
+                         (id, sales_invoice_id, product_name, product_id, quantity, unit_price, tax, created_by, created_at)
+                         VALUES ('$item_id', '$sales_invoice_id', '$product_name', $product_id_sql, $quantity, $unit_price, $tax, '$username', '$now')";
 
             if (!mysqli_query($conn, $item_sql)) {
                 throw new Exception(mysqli_error($conn));

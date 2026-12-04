@@ -30,8 +30,16 @@ function calculatePurchaseInvoiceTotal($conn, $purchase_invoice_id) {
 // approved. No inventory/COGS layer exists yet, so this posts straight to a default
 // expense account. Skips (never blocks approval, never guesses an account) if the
 // company hasn't configured its default payable/purchase-expense accounts yet.
-function postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id, $total_invoice, $transaction_date, $username) {
+//
+// $total_invoice is in the invoice's own currency (e.g. USD); $kurs is the exchange
+// rate to IDR stored on the invoice (NULL/1 for IDR invoices). The journal is always
+// posted in IDR — posting the foreign-currency figure directly understates/overstates
+// Hutang Usaha and every report that reads from it (P0-1).
+function postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id, $total_invoice, $kurs, $transaction_date, $username) {
     if ($total_invoice <= 0) return;
+
+    $kurs = ($kurs !== null && (float)$kurs > 0) ? (float)$kurs : 1.0;
+    $total_invoice_idr = roundMoneyHalfUp(bcmul((string)$total_invoice, (string)$kurs, 6), 2);
 
     $expense_account = getDefaultAccountCode($conn, $company_id, 'is_default_purchase_expense');
     $payable_account  = getDefaultAccountCode($conn, $company_id, 'is_default_payable');
@@ -42,10 +50,14 @@ function postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id
         return;
     }
 
-    postGeneralJournalEntry($conn, $company_id, substr($transaction_date, 0, 10), "Pengakuan hutang - purchase_invoice $purchase_invoice_id",
+    $memo = $kurs !== 1.0
+        ? "Pengakuan hutang - purchase_invoice $purchase_invoice_id (valas $total_invoice @ kurs $kurs)"
+        : "Pengakuan hutang - purchase_invoice $purchase_invoice_id";
+
+    postGeneralJournalEntry($conn, $company_id, substr($transaction_date, 0, 10), $memo,
         'purchase_invoice', $purchase_invoice_id, [
-            ['account_code_id' => $expense_account['id'], 'amount' => $total_invoice],
-            ['account_code_id' => $payable_account['id'], 'amount' => $total_invoice],
+            ['account_code_id' => $expense_account['id'], 'amount' => $total_invoice_idr],
+            ['account_code_id' => $payable_account['id'], 'amount' => $total_invoice_idr],
         ], $username);
 }
 
@@ -127,6 +139,14 @@ function createPurchaseInvoice($conn, $input, $username, $company_id) {
                 return;
             }
         }
+        if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
+            $product_id_check = mysqli_real_escape_string($conn, $item['product_id']);
+            $product_check = mysqli_query($conn, "SELECT 1 FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_check' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+            if (mysqli_num_rows($product_check) === 0) {
+                jsonResponse(404, 'Product not found');
+                return;
+            }
+        }
     }
 
     $invoice_display_number = trim(mysqli_real_escape_string($conn, $input['invoice_display_number']));
@@ -182,9 +202,24 @@ function createPurchaseInvoice($conn, $input, $username, $company_id) {
             $vat            = isset($item['vat']) && $item['vat'] !== '' ? mysqli_real_escape_string($conn, (string)$item['vat']) : '0';
             $total          = isset($item['total']) && $item['total'] !== '' ? mysqli_real_escape_string($conn, (string)$item['total']) : bcadd(roundMoneyHalfUp(bcmul($quantity, $unit_price, 6), 2), $vat, 2);
 
+            // product_id is optional; when provided it was already validated against
+            // this company's product master above, and the item's product_name is
+            // overwritten with the master's current name so the stored snapshot
+            // always matches the resolved product (P0-6).
+            $product_id_sql = 'NULL';
+            if (isset($item['product_id']) && trim((string)$item['product_id']) !== '') {
+                $product_id_val = mysqli_real_escape_string($conn, $item['product_id']);
+                $product_row = mysqli_query($conn, "SELECT product_name FROM " . APP_SCHEMA . ".product WHERE id = '$product_id_val' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+                $product_row = $product_row ? mysqli_fetch_assoc($product_row) : null;
+                if ($product_row) {
+                    $product_name    = mysqli_real_escape_string($conn, $product_row['product_name']);
+                    $product_id_sql  = "'$product_id_val'";
+                }
+            }
+
             $item_sql = "INSERT INTO " . APP_SCHEMA . ".purchase_invoice_item
-                         (id, purchase_invoice_id, product_name, quantity, packaging_size, unit_price, vat, total, created_by, created_at)
-                         VALUES ('$item_id', '$purchase_invoice_id', '$product_name', $quantity, $packaging_size, $unit_price, $vat, $total, '$username', '$now')";
+                         (id, purchase_invoice_id, product_name, product_id, quantity, packaging_size, unit_price, vat, total, created_by, created_at)
+                         VALUES ('$item_id', '$purchase_invoice_id', '$product_name', $product_id_sql, $quantity, $packaging_size, $unit_price, $vat, $total, '$username', '$now')";
 
             if (!mysqli_query($conn, $item_sql)) {
                 throw new Exception(mysqli_error($conn));
@@ -322,7 +357,7 @@ function deletePurchaseInvoice($conn, $purchase_invoice_id, $username, $company_
 
 function approvePurchaseInvoice($conn, $purchase_invoice_id, $input, $username, $company_id) {
     $purchase_invoice_id = mysqli_real_escape_string($conn, $purchase_invoice_id);
-    $check = mysqli_query($conn, "SELECT pi.invoice_display_number, pi.supplier_id, pi.created_by, ps.status_name
+    $check = mysqli_query($conn, "SELECT pi.invoice_display_number, pi.supplier_id, pi.created_by, pi.kurs, ps.status_name
             FROM " . APP_SCHEMA . ".purchase_invoice pi
             LEFT JOIN " . APP_SCHEMA . ".purchase_status ps ON ps.id = pi.status_id
             WHERE pi.id = '$purchase_invoice_id' AND pi.company_id = '$company_id' AND pi.deleted_at IS NULL LIMIT 1");
@@ -355,7 +390,7 @@ function approvePurchaseInvoice($conn, $purchase_invoice_id, $input, $username, 
 
         $total_invoice = calculatePurchaseInvoiceTotal($conn, $purchase_invoice_id);
         seedFinancePaymentBaseline($conn, $company_id, $purchase_invoice['invoice_display_number'], $total_invoice, null, $purchase_invoice['supplier_id'], $username);
-        postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id, $total_invoice, $now, $username);
+        postPurchaseInvoiceRecognition($conn, $company_id, $purchase_invoice_id, $total_invoice, $purchase_invoice['kurs'] ?? null, $now, $username);
 
         $conn->commit();
     } catch (Exception $e) {

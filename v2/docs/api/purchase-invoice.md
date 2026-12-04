@@ -119,6 +119,7 @@ Create a new purchase invoice together with its items. Requires the referenced p
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | product_name | string | Yes | — |
+| product_id | string | No | Optional link to the product master (`GET /api/v2/product`). When provided, must reference an existing, non-deleted product in the same company; `product_name` is then overwritten with that product's current name |
 | quantity | number | Yes | — |
 | packaging_size | number | Yes | — |
 | unit_price | number | Yes | — |

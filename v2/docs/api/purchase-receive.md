@@ -114,11 +114,21 @@ Create a new purchase receive together with its items. Requires the referenced p
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | product_name | string | Yes | — |
+| product_id | string | No | Optional link to the product master (`GET /api/v2/product`). When provided, must reference an existing, non-deleted product in the same company; `product_name` is then overwritten with that product's current name. Also used by `{id}/approve` to resolve the product for the auto stock-in, in place of the legacy name match |
 | quantity | number | Yes | — |
 | packaging_size | number | Yes | — |
 | unit_price | number | Yes | — |
 | vat | number | No | Defaults to `0` |
 | total | number | No | Defaults to `(quantity * unit_price) + vat` if not provided |
+| lots | array | No | Splits this item's physical receipt across several batch/LOT numbers — see below. If omitted, one implicit lot is created covering the full `quantity`, using the document-level `qc_hold` as its QC state |
+
+**`items[].lots[]` object** — one physical LOT the received quantity is split across (e.g. 1000kg arriving as 10 x 100kg drums, each with its own supplier batch number). When approved, each row opens its own `warehouse_lot`:
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| lot_number | string | No | Free-text supplier/internal batch number. `null`/omitted leaves the LOT unlabeled (shown as a FIFO ordinal on the FE) |
+| quantity | number | Yes | Must be `> 0`. The sum of all `lots[].quantity` for an item **must exactly equal** that item's `quantity`, or the request is rejected with `400` |
+| qc_hold | boolean | No | QC decision for this specific LOT (defaults to `false`/passed) — independent per LOT, not shared across the item or document |
 
 #### Response `201 Created`
 
@@ -154,6 +164,14 @@ Create a new purchase receive together with its items. Requires the referenced p
 {
   "status_code": 400,
   "status_message": "items.product_name is required",
+  "data": []
+}
+```
+
+```json
+{
+  "status_code": 400,
+  "status_message": "items.lots quantity total (900.000) must equal item quantity (1000.000)",
   "data": []
 }
 ```
@@ -654,4 +672,7 @@ Update a purchase receive item — this is how `quantity` and `unit_price` get c
 - **List and detail responses also resolve reference IDs to their display names**, alongside the existing `*_id` field (both are returned): `purchase_order_id` → `po_display_number`, `supplier_id` → `supplier_name`, `ship_via_id` → `ship_name`, `status_id` → `status_name`. All are `LEFT JOIN`ed, so the resolved field is `null` if the referenced record is missing or was deleted; the `*_id` field is unaffected either way.
 - **`POST` (create) and `PATCH .../approve`/`.../reject` now trigger notifications** — in-app + WhatsApp to the users holding `notification.purchase_receive.approver` on create, and to the receive's creator on approve/reject. This is a side effect only; it does not change this endpoint's own request/response shape. See `notification.md`.
 - **`GET .../export` has no v1 precedent** — v1 never had a purchase receive export. It is built fresh with `PhpOffice\PhpWord` (no Word template file), styled to match the purchase-order export's header/table/signature layout.
-- **The items sub-resource (`/api/v2/purchase-receive/{id}/items`) is new** — added specifically so `quantity`/`unit_price`/`packaging_size` can be corrected on a rejected receive before resubmitting, which was previously impossible (`PUT /api/v2/purchase-receive/{id}` never touched items). Unlike the equivalent purchase-order sub-resource, there is no `POST`/`DELETE` here — receive items can only be updated in place, not added or removed, since they're always created together with the parent record.
+- **The items sub-resource (`/api/v2/purchase-receive/{id}/items`) is new** — added specifically so `quantity`/`unit_price`/`packaging_size` can be corrected on a rejected receive before resubmitting, which was previously impossible (`PUT /api/v2/purchase-receive/{id}` never touched items). Unlike the equivalent purchase-order sub-resource, there is no `POST`/`DELETE` here — receive items can only be updated in place, not added or removed, since they're always created together with the parent record. `PUT .../items/{item_id}` also accepts `lots` (replaces that item's whole LOT breakdown) — pass it with or without the scalar fields.
+- **`PATCH .../approve` opens one `warehouse_lot` per LOT row (`items[].lots[]`), not one per item** — each row's own `qc_hold` decides that LOT's `qc_status` (`hold`/`passed`) and its `lot_number` is carried onto the created `warehouse_lot`. Items created before LOT splitting existed (or created without `lots`) still get exactly one implicit, unlabeled LOT using the document-level `qc_hold` — unchanged from the original P0-3 behavior. Both list/detail responses for a purchase receive, and the items sub-resource, return each item's current LOT breakdown as `items[].lots[]` (`id`, `lot_number`, `quantity`, `qc_hold`) — this reflects what's been entered on the receive, not the `warehouse_lot` rows created at approval (fetch those from `GET /api/v2/warehouse-lot?source_module=purchase_receive&source_document_id={id}`, new filter params).
+- **`qc_hold`/`items[].lots[].qc_hold` are silently forced to `false` when the company's `qc_hold_enabled` warehouse setting is off** (`GET /api/v2/warehouse-setting`, v58) — a disabled company can never end up with a held lot even via an older client that still sends `qc_hold: true`.
+- **`PATCH .../approve` skips opening any `warehouse_lot`/`warehouse_transaction` rows entirely when the company's `auto_stock_in_enabled` warehouse setting is off** (v59) — the document is still marked Approved and an audit log entry (`warehouse_sync_skipped`) is recorded, but the warehouse team must post the stock_in themselves afterward via the manual `POST /api/v2/warehouse-transaction` (`stock_in`) flow. Query the setting first if the caller needs to know whether to expect `warehouse_lot` rows to appear after approving.

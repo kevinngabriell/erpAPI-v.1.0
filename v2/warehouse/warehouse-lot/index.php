@@ -2,6 +2,8 @@
 
 require_once __DIR__ . '/../../general.php';
 require_once __DIR__ . '/../../connection/db.php';
+require_once __DIR__ . '/../../helpers/audit_log.php';
+require_once __DIR__ . '/../../helpers/permission.php';
 
 function getAllWarehouseLots($conn, $company_id, $params) {
     $page   = max(1, (int)($params['page']  ?? 1));
@@ -16,6 +18,15 @@ function getAllWarehouseLots($conn, $company_id, $params) {
     if (isset($params['location_id']) && trim($params['location_id']) !== '') {
         $location_id = mysqli_real_escape_string($conn, $params['location_id']);
         $where .= " AND wl.location_id = '$location_id'";
+    }
+    if (isset($params['qc_status']) && in_array($params['qc_status'], ['pending', 'passed', 'hold'], true)) {
+        $where .= " AND wl.qc_status = '" . $params['qc_status'] . "'";
+    }
+    if (isset($params['source_module']) && trim($params['source_module']) !== '') {
+        $where .= " AND wl.source_module = '" . mysqli_real_escape_string($conn, $params['source_module']) . "'";
+    }
+    if (isset($params['source_document_id']) && trim($params['source_document_id']) !== '') {
+        $where .= " AND wl.source_document_id = '" . mysqli_real_escape_string($conn, $params['source_document_id']) . "'";
     }
 
     $from = APP_SCHEMA . ".warehouse_lot wl
@@ -177,12 +188,38 @@ function deleteWarehouseLot($conn, $warehouse_lot_id, $username, $company_id) {
     }
 }
 
+// Releases a lot held for QC (qc_status 'pending'/'hold') so FIFO stock-out
+// can draw from it again — the other half of P0-3's "QC hold" claim.
+function releaseWarehouseLotQc($conn, $warehouse_lot_id, $username, $company_id) {
+    $warehouse_lot_id = mysqli_real_escape_string($conn, $warehouse_lot_id);
+
+    $check = mysqli_query($conn, "SELECT qc_status FROM " . APP_SCHEMA . ".warehouse_lot WHERE id = '$warehouse_lot_id' AND company_id = '$company_id' AND deleted_at IS NULL LIMIT 1");
+    if (mysqli_num_rows($check) === 0) {
+        jsonResponse(404, 'Warehouse lot not found');
+        return;
+    }
+    $lot = mysqli_fetch_assoc($check);
+    if ($lot['qc_status'] === 'passed') {
+        jsonResponse(400, 'Warehouse lot is not on QC hold');
+        return;
+    }
+
+    $now = date('Y-m-d H:i:s');
+    if (mysqli_query($conn, "UPDATE " . APP_SCHEMA . ".warehouse_lot SET qc_status = 'passed', updated_by = '$username', updated_at = '$now' WHERE id = '$warehouse_lot_id' AND company_id = '$company_id'")) {
+        insertAuditLog($conn, $company_id, 'warehouse_lot', $warehouse_lot_id, 'qc_released', $username);
+        jsonResponse(200, 'Warehouse lot QC released successfully');
+    } else {
+        jsonResponse(500, 'Failed to release warehouse lot QC', safeDbError($conn));
+    }
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
-$authUser   = requireAuth();
-$method     = $_SERVER['REQUEST_METHOD'];
-$company_id = $authUser['company_id'] ?? null;
-$username   = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$authUser    = requireAuth();
+$method      = $_SERVER['REQUEST_METHOD'];
+$company_id  = $authUser['company_id'] ?? null;
+$username    = $authUser['sub'] ?? $authUser['user_id'] ?? null;
+$app_role_id = $authUser['app_role_id'] ?? null;
 
 if (!$company_id) {
     jsonResponse(400, 'company_id is required');
@@ -190,13 +227,21 @@ if (!$company_id) {
 }
 
 $warehouse_lot_id = !empty($action) ? $action : null;
+$sub_action        = $parts[4] ?? '';
 
 try {
     $conn = getConn();
     $company_id = mysqli_real_escape_string($conn, $company_id);
     $username = mysqli_real_escape_string($conn, $username);
 
-    if ($warehouse_lot_id) {
+    if ($warehouse_lot_id && $sub_action === 'release-qc') {
+        if ($method !== 'PATCH') { methodNotAllowed(['PATCH']); }
+        if (!userHasPermission($conn, $app_role_id, 'warehouse.qc.release')) {
+            jsonResponse(403, 'You do not have permission to release QC hold');
+        }
+        releaseWarehouseLotQc($conn, $warehouse_lot_id, $username, $company_id);
+
+    } elseif ($warehouse_lot_id) {
         switch ($method) {
             case 'GET':
                 getDetailWarehouseLot($conn, $warehouse_lot_id, $company_id);
